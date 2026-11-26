@@ -399,10 +399,15 @@ FailureOr<OwningOpRef<ModuleOp>> linkSourceUnits(
   if (!root)
     return emitError() << "link top is not a supplied module definition: @"
                        << top;
-  if (target == SourceLinkTarget::Routed && llvm::any_of(linked->getOps<ac::ModuleOp>(),
-        [](ac::ModuleOp module) { return module->hasAttr("ac.execution_model"); }))
-    return root.emitOpError("execution-model selection currently requires final linking");
-  if (failed(selectExecutionModel(*linked, root, execution)))
+  if (target == SourceLinkTarget::Routed && !execution.empty())
+    return root.emitOpError("execution-model selection requires final linking");
+  auto model = root->getAttrOfType<DictionaryAttr>("ac.execution_model");
+  auto profile = model ? model.getAs<StringAttr>("profile") : StringAttr();
+  // The fixed-point model is already clocked. Validate it and publish its
+  // timing metadata without deriving a different graph for the anchor.
+  if ((target == SourceLinkTarget::Hardware ||
+       (profile && profile.getValue() == "clocked_fixedpoint_v1")) &&
+      failed(selectExecutionModel(*linked, root, execution)))
     return failure();
   if (root->hasAttr("ac.reference_parameters"))
     return root.emitOpError()

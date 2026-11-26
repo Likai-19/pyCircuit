@@ -342,6 +342,66 @@ private:
     return success();
   }
 
+  LogicalResult emitTableMap(ac::TableMapOp map) {
+    auto shape = context.extents(
+        cast<ac::TableType>(map.getResult(0).getType()), map);
+    Block &body = map.getBody().front();
+    auto ordinalWidth = context.width(body.getArgument(0).getType(), map);
+    if (failed(shape) || failed(ordinalWidth))
+      return failure();
+
+    llvm::SmallVector<std::string> operands;
+    for (Value operand : map->getOperands()) {
+      auto expression = value(operand);
+      if (failed(expression))
+        return failure();
+      operands.push_back(std::move(*expression));
+    }
+    for (Value result : map.getResults()) {
+      auto type = context.type(result.getType(), map);
+      if (failed(type))
+        return failure();
+      std::string name = "pyc_v" + std::to_string(next_++);
+      out << "    [[maybe_unused]] " << *type << ' ' << name << "{};\n";
+      expressions_[result] = std::move(name);
+    }
+
+    std::string ordinal = "pyc_v" + std::to_string(next_++);
+    out << "    std::uint64_t " << ordinal << " = 0;\n";
+    std::string subscripts;
+    for (uint64_t extent : *shape) {
+      std::string index = "pyc_v" + std::to_string(next_++);
+      out << "    for (std::size_t " << index << " = 0; " << index << " < "
+          << extent << "ULL; ++" << index << ") {\n";
+      subscripts += "[" + index + "]";
+    }
+
+    // The region's first argument is the row-major ordinal, followed by
+    // one element from each input Table and then the unchanged captures.
+    expressions_[body.getArgument(0)] =
+        "pyc_bits<" + *ordinalWidth + ">(" + ordinal + ")";
+    for (auto [index, argument] :
+         llvm::enumerate(body.getArguments().drop_front())) {
+      auto &expression = operands[index];
+      expressions_[argument] = index < map.getTables().size()
+                                   ? "(" + expression + ")" + subscripts
+                                   : std::move(expression);
+    }
+    auto yield = cast<ac::YieldOp>(body.getTerminator());
+    for (auto [result, element] :
+         llvm::zip(map.getResults(), yield.getValues())) {
+      auto expression = value(element);
+      if (failed(expression))
+        return failure();
+      out << "    " << expressions_.lookup(result) << subscripts << " = "
+          << *expression << ";\n";
+    }
+    out << "    ++" << ordinal << ";\n";
+    for (size_t axis = 0; axis < shape->size(); ++axis)
+      out << "    }\n";
+    return success();
+  }
+
   LogicalResult emitValue(Operation *op) {
     auto resultType = [&](unsigned index) {
       return context.type(op->getResult(index).getType(), op);
@@ -590,6 +650,8 @@ private:
       expressions_[op->getResult(0)] = std::move(name);
       return success();
     }
+    if (auto map = dyn_cast<ac::TableMapOp>(op))
+      return emitTableMap(map);
     if (isa<ac::TableViewOp>(op)) {
       // Admission accepted identity views only.
       auto input = value(op->getOperand(0));

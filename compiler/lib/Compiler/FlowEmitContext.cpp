@@ -23,7 +23,7 @@ bool isFlowValueOperation(Operation *op) {
              ac::BitsExtractOp, ac::BitsResizeOp, ac::StructCreateOp,
              ac::StructGetOp, ac::EnumCreateOp, ac::EnumToBitsOp,
              ac::EnumFromBitsOp, ac::TableCreateOp, ac::TableSplatOp,
-             ac::TableViewOp, ac::TableReadOp, ac::TableGetOp,
+             ac::TableMapOp, ac::TableViewOp, ac::TableReadOp, ac::TableGetOp,
              ac::ValueMergeOp, ac::ValueRequireOp>(op);
 }
 
@@ -350,11 +350,20 @@ LogicalResult FlowEmitContext::admitOperation(Operation *op) {
                << "flow target observes Bits of at most 64 bits";
     }
   }
+  auto admitValueRegion = [&](Block &body) -> LogicalResult {
+    for (Operation &nested : body.without_terminator()) {
+      if (!isFlowValueOperation(&nested))
+        return nested.emitOpError()
+               << "operation is not supported inside a flow value region";
+      if (failed(admitOperation(&nested)))
+        return failure();
+    }
+    return success();
+  };
   if (auto rule = dyn_cast<ac::RuleOp>(op))
-    for (Operation &nested : rule.getBody().front())
-      if (!isFlowValueOperation(&nested) && !isa<ac::YieldOp>(nested))
-        return (&nested)->emitOpError()
-               << "operation is not supported inside a flow Rule";
+    return admitValueRegion(rule.getBody().front());
+  if (auto map = dyn_cast<ac::TableMapOp>(op))
+    return admitValueRegion(map.getBody().front());
   if (auto binary = dyn_cast<ac::BitsBinaryOp>(op))
     if (binary.getOpcode() == "udiv" || binary.getOpcode() == "urem") {
       // A runtime divisor is X on zero in hardware; a two-state model has

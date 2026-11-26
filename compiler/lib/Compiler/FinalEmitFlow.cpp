@@ -38,6 +38,17 @@ constexpr llvm::StringLiteral flowSupport = R"pyc(#pragma once
 using pyc_bit = gfsim::Bits<1>;
 template <class T, std::size_t N> using pyc_table = std::array<T, N>;
 
+// Visit two-state leaves in the packed port layout order, high bits first.
+template <unsigned W, class Visitor>
+void pyc_for_each_bits(gfsim::Bits<W> &bits, Visitor &visit) {
+  visit(bits);
+}
+template <class T, std::size_t N, class Visitor>
+void pyc_for_each_bits(pyc_table<T, N> &table, Visitor &visit) {
+  for (auto &element : table)
+    pyc_for_each_bits(element, visit);
+}
+
 template <unsigned W>
 constexpr gfsim::Bits<W> pyc_bits(std::uint64_t value) {
   // Parentheses select the word constructor; braces would pick the
@@ -464,6 +475,8 @@ LogicalResult emitEnum(FlowEmitContext &context, ac::EnumOp declaration,
     out << "namespace " << parts[index] << " {\n";
   out << "struct " << parts.back() << " { gfsim::Bits<"
       << declaration.getWidth().getCanonicalValue() << "> code{}; };\n";
+  out << "template <class Visitor>\nvoid pyc_for_each_bits(" << parts.back()
+      << " &value, Visitor &visit) { visit(value.code); }\n";
   for (std::size_t index = 0; index + 1 < parts.size(); ++index)
     out << "}\n";
   return success();
@@ -493,6 +506,7 @@ LogicalResult emitRecord(FlowEmitContext &context, ac::StructOp record,
   for (std::size_t index = 0; index + 1 < parts.size(); ++index)
     out << "namespace " << parts[index] << " {\n";
   out << "struct " << parts.back() << " {\n";
+  SmallVector<std::string> members;
   for (auto raw : record.getFields()) {
     auto field = cast<DictionaryAttr>(raw);
     auto fieldType = context.type(field.getAs<TypeAttr>("type").getValue(),
@@ -503,8 +517,13 @@ LogicalResult emitRecord(FlowEmitContext &context, ac::StructOp record,
     if (failed(fieldType) || failed(member))
       return failure();
     out << "  " << *fieldType << ' ' << *member << "{};\n";
+    members.push_back(std::move(*member));
   }
-  out << "};\n";
+  out << "};\ntemplate <class Visitor>\nvoid pyc_for_each_bits(" << parts.back()
+      << " &value, Visitor &visit) {\n  using ::pyc_for_each_bits;\n";
+  for (const auto &member : members)
+    out << "  pyc_for_each_bits(value." << member << ", visit);\n";
+  out << "}\n";
   for (std::size_t index = 0; index + 1 < parts.size(); ++index)
     out << "}\n";
   return success();
@@ -546,7 +565,13 @@ LogicalResult emitDut(FlowEmitContext &context, llvm::raw_ostream &out) {
       root.outputMembers, out,
       [&](const std::string &member) { out << "root_->" << member; });
   out << "}; }\n"
-      << "  // One Work/Xfer step is one clock cycle. False means a source\n"
+       << "  // Evaluate without stepping or publishing observations.\n"
+       << "  bool evaluate(bool check) {\n"
+       << "    root_->Work();\n"
+       << "    if (check) root_->pyc_publish_failure();\n"
+       << "    return !check || !failed();\n"
+       << "  }\n"
+       << "  // One Work/Xfer step is one clock cycle. False means a source\n"
       << "  // check failed and nothing committed.\n"
       << "  bool step() {\n    system_.Step();\n    return !failed();\n  }\n"
       << "  bool failed() const { return sink_.failed; }\n"
@@ -576,6 +601,14 @@ emitFlowSourceParts(ModuleOp routed, ac::HardwareAnalysis &analysis) {
   FinalCppSourceParts parts;
   parts.rootCppName = root.type;
   parts.rootHeaderPath = context.rootNames().header;
+  if (auto protocol =
+          routed->getAttrOfType<StringAttr>("ac.execution_protocol");
+      protocol && protocol.getValue() == "clocked_fixedpoint_v1") {
+    auto portMap = context.hardware.rootPortMap(/*rtl=*/false);
+    if (failed(portMap))
+      return failure();
+    parts.portMap = std::move(*portMap);
+  }
   parts.simulationConfig =
       "{\"deadlock_window\":null,\"max_domain_cycles\":{},"
       "\"max_ticks\":9223372036854775807,"

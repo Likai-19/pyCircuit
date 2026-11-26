@@ -23,7 +23,7 @@ def write_changed(path, text):
         path.write_text(text)
 
 
-def bridge_source(ports, state_output):
+def bridge_source(ports, state_output, target="cpp"):
     domain = ports["domains"]
     data_inputs = [p for p in ports["inputs"] if p["ordinal"] not in domain.values()]
     outputs = ports["outputs"]
@@ -40,6 +40,10 @@ def bridge_source(ports, state_output):
     for name in [incoming["wire"], state["wire"], packet["wire"], clock, reset]:
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
             raise _DriverError("invalid generated bridge port identifier")
+    if target == "flow":
+        return flow_bridge_source(
+            incoming["wire"], state["wire"], packet["wire"], reset
+        )
     text = r"""
 #include "pycircuit_system.hpp"
 #include <cstdint>
@@ -104,6 +108,102 @@ int main(){try{
         "STATE": state["wire"],
         "PACKET": packet["wire"],
         "CLK": clock,
+        "RST": reset,
+    }.items():
+        text = text.replace("@" + key + "@", value)
+    return text
+
+
+def flow_bridge_source(incoming, state, packet, reset):
+    text = r"""
+#include "pycircuit_system.hpp"
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+template <class T> T decode(const std::string &text) {
+  T value{};
+  std::size_t offset = 0;
+  auto decodeBits = [&]<unsigned W>(gfsim::Bits<W> &bits) {
+    for (unsigned i = W; i > 0; --i) {
+      if (offset == text.size())
+        throw std::runtime_error("input width");
+      const char symbol = text[offset++];
+      if (symbol == '1') {
+        const auto bit = i - 1;
+        bits.setWord(bit / 64, bits.word(bit / 64) | (uint64_t{1} << (bit % 64)));
+      } else if (symbol != '0') {
+        throw std::runtime_error("flow input requires two-state bits");
+      }
+    }
+  };
+  pyc_for_each_bits(value, decodeBits);
+  if (offset != text.size())
+    throw std::runtime_error("input width");
+  return value;
+}
+
+template <class T> std::string encode(T value) {
+  std::string text;
+  auto encodeBits = [&]<unsigned W>(const gfsim::Bits<W> &bits) {
+    for (unsigned i = W; i > 0; --i)
+      text += bits.bit(i - 1) ? '1' : '0';
+  };
+  pyc_for_each_bits(value, encodeBits);
+  return text;
+}
+
+int main() {
+  try {
+    pyc_dut dut;
+    pyc_dut::Inputs inputs{};
+    dut.system().Reset();
+    for (std::string command; std::cin >> command;) {
+      if (command == "S") {
+        dut.evaluate(false);
+        std::cout << encode(dut.sample().@STATE@) << std::endl;
+        continue;
+      }
+      if (command != "Q" && command != "R" && command != "T")
+        throw std::runtime_error("unsupported clocked command");
+      std::string raw;
+      if (!(std::cin >> raw))
+        throw std::runtime_error("input record missing");
+      inputs.@INPUT@ = decode<decltype(inputs.@INPUT@)>(raw);
+      inputs.@RST@ = pyc_bool(command == "R");
+      dut.drive(inputs);
+      if (command == "Q") {
+        if (!dut.evaluate(true))
+          throw std::runtime_error(dut.failure().message);
+        std::cout << encode(dut.sample().@PACKET@) << std::endl;
+        continue;
+      }
+
+      dut.evaluate(false);
+      const auto before = encode(dut.sample().@STATE@);
+      if (!dut.step()) {
+        std::cout << "FAIL " << before << std::endl;
+        return 0;
+      }
+      const auto pins = encode(dut.sample().@PACKET@);
+      inputs.@RST@ = pyc_false;
+      dut.drive(inputs);
+      dut.evaluate(false);
+      std::cout << pins << ' ' << (before == encode(dut.sample().@STATE@))
+                << std::endl;
+      dut.take_events();
+    }
+    return 0;
+  } catch (const std::exception &error) {
+    std::cerr << "clocked flow bridge: " << error.what() << '\n';
+    return 1;
+  }
+}
+"""
+    for key, value in {
+        "INPUT": incoming,
+        "STATE": state,
+        "PACKET": packet,
         "RST": reset,
     }.items():
         text = text.replace("@" + key + "@", value)
@@ -192,7 +292,7 @@ def build_bridge(generated, output, prefix, state_output=1, timeout=180):
             build_rtl_bridge(generated, output, prefix, ports, state_output, timeout),
             ports,
         )
-    source = bridge_source(ports, state_output)
+    source = bridge_source(ports, state_output, receipt["target"])
     write_changed(output / "main.cpp", source)
     write_changed(
         output / "CMakeLists.txt",

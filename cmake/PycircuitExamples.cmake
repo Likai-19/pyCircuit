@@ -299,7 +299,7 @@ function(pycircuit_add_example name)
     add_custom_command(OUTPUT "${_anchor}/anchor.json"
       COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}"
       COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_anchor}"
-      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" ${_execution_args} --target anchor -o "${_anchor}" --replace
+      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" --target anchor -o "${_anchor}" --replace
       DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
     add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/flow/generated.json"
       COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${CMAKE_CURRENT_BINARY_DIR}/flow"

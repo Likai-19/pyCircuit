@@ -15,8 +15,11 @@ published through the repository's release workflow.
   the Runtime component and the wheel. Source checks, log observations and the
   failure report follow the hardware C++ target: flow cycle k holds the
   observations of hardware epochs 2k-1 and 2k. Queue, Memory and Table leaves,
-  externs, `ac.table.map` and explicit System samples are rejected before
+  externs and explicit System samples are rejected before
   publication. See `docs/rfcs/contracts/high-level-flow-runtime.md`.
+- Support pure `ac.table.map` regions in flow. Fixed-point Module roots can
+  run in timing mode with the external word-memory adapter, including the
+  RV32I Core example.
 - Add `tests/system/test_flow_target.py` to the nightly API list. It compares
   the flow target with the hardware C++ target per cycle.
 

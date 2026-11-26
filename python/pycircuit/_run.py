@@ -60,6 +60,8 @@ def run_command(
 ) -> None:
     if execution not in (None, "functional", "timing"):
         raise _DriverError("execution must be functional or timing")
+    if target == "flow" and (execution == "functional" or inputs is not None):
+        raise _DriverError("flow supports cycle-level timing and clocked memory inputs")
     if memory is not None and (
         inputs is not None
         or model is None

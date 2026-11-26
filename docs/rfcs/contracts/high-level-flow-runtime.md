@@ -28,21 +28,33 @@ rejected here rather than simulated with different semantics.
 pycircuit link units/child units/top --top demo.top.Top --target anchor -o anchor
 pycircuit emit anchor --target flow -o flow
 pycircuit run examples/<design> --target flow --cycles N
+pycircuit run designs/rv32i_core --target flow --execution timing \
+  --model rv32i_core.core.Core --memory <program-dir>/simulation.json
 ```
 
 `emit --target flow` loads a saved routed anchor through the existing loader
 and verifier and does not refine it. It offers no `--format source` and no
-`--rtl-mode`. The anchor must select one closed `@system`.
+`--rtl-mode`. A closed `@system` supplies its own stimulus. A Module root can
+expose typed inputs and outputs through `pyc_dut`.
 
 `run --target flow` links the anchor, emits, builds `pycircuit_sim` and runs it
 for `--cycles N` cycles. `--workers` must be 1. `run-execution.json` records
 `backend: "flow"` and one sampling epoch per requested cycle.
 
+For a Module declaring `clocked_fixedpoint_v1`, the routed link validates
+the declaration and retains its timing descriptor in the anchor. Flow
+emits a port map with that descriptor. With `--memory`, the host drives
+the Module through the declared blocking word-memory interface. Queries
+evaluate Work without committing, and each tick advances one complete cycle.
+The memory configuration supplies the cycle limit. Functional idle-cycle
+skipping and typed request streams remain outside the flow execution model.
+
 The emitted directory is a managed publication with the same roles as the
 hardware C++ target: `generated.json`, `simulation_config.json`,
 `simulation_verification.json`, `CMakeLists.txt`, one source group per source
-unit with its source map, plus `pycircuit_support.hpp`, `pycircuit_system.hpp`
-and `simulation_main.cpp`. `pycircuit_modules` links
+unit with its source map, plus `pycircuit_support.hpp` and
+`pycircuit_system.hpp`. A closed System also emits `simulation_main.cpp`.
+`pycircuit_modules` links
 `pycircuit::pyc_flow_runtime`; the model needs C++20.
 
 ## Execution model
@@ -88,6 +100,7 @@ extents must be concrete.
 | Struct and Enum create/get/convert | Field access and code comparison. |
 | `table.create`, `table.splat`, identity `table.view`, `table.read` | Array construction and indexing. |
 | `table.get` | A rank-one Table. An out-of-range index reads a zero value and returns a false in-range flag. |
+| `table.map` | Evaluate the pure region once per row-major element, binding its ordinal, input elements and captures. Each yield supplies one element of its corresponding result Table. |
 | `value.merge` | Whole values, or one top-level Struct field per row. The first row on a true path wins. |
 | `value.require` | `path ? availability : 1`. The payload is a source-use reference and is not evaluated. |
 
@@ -118,21 +131,20 @@ Emission diagnoses these on the anchor and publishes nothing:
   whose clock is not the module clock.
 - Check kinds other than `assert`, `range` and `guard_known`; observations
   other than `log` and `print`; observed values wider than 64 bits.
-- Any operation inside a Rule that is not in the table above, including
-  `ac.table.map`, `ac.table.match`, `ac.table.choose`, `ac.table.fold` and
+- Any operation inside a Rule or Table map that is not in the table above,
+  including `ac.table.match`, `ac.table.choose`, `ac.table.fold` and
   `ac.table.index`.
 - A non-identity Table view; `udiv`/`urem` by a runtime or zero divisor;
   `value.merge` paths below a top-level Struct field.
 - Any other operation, and a true combinational value cycle.
 
-Two rejections happen earlier, in the baseline link to an anchor: execution
-model selection requires final linking, and a Memory pin that needs its final
-idle carrier.
+Explicit execution-model selection remains a final-link option. Memory leaves
+requiring a final idle carrier still fail at link to an anchor.
 
 ## Not provided
 
-Queue, Memory and Table leaves, `ac.table.map`, extern implementations,
-`ac.report`, and host drivers for Module roots remain separate work. The
+Queue, Memory and Table leaves, extern implementations and `ac.report`
+remain separate work. The
 shared example verifier does not compare flow with the other backends, and the
 SDK capability catalog does not list this target.
 

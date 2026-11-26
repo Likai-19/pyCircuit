@@ -265,6 +265,16 @@ int main(int argc, char **argv) {
     result["simulation_config"] = parts->simulationConfig;
     result["source_check_count"] = parts->sourceCheckCount;
     result["root_cpp_name"] = parts->rootCppName;
+    if (!parts->portMap.empty()) {
+      auto ports = llvm::json::parse(parts->portMap);
+      if (!ports) {
+        llvm::consumeError(ports.takeError());
+        emitError() << "invalid generated flow root port map";
+        return 1;
+      }
+      (*ports->getAsObject())["target"] = "flow";
+      result["port_availability"] = std::move(*ports);
+    }
     result["source_groups"] = std::move(groups);
   } else if (target == "cpp") {
     auto parts = acir::compiler::emitCppSourceParts(*package, analysis);
