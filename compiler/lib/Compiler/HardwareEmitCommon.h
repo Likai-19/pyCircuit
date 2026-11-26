@@ -22,6 +22,15 @@ struct EmitNames {
   std::string source;
   std::string verilog;
 };
+// Output names of one definition, shared by every emitter: the qualified C++
+// class and namespace, its family class, the RTL name and the per-owner paths.
+mlir::FailureOr<EmitNames> computeEmitNames(ac::HardwareAnalysis &analysis,
+                                            ac::ModuleOp definition);
+// Dot-separated hardware symbol with every component legalized and joined by
+// `separator`: the one naming rule for definition and nominal symbols.
+mlir::FailureOr<std::string>
+qualifiedHardwareSymbol(llvm::StringRef symbol, llvm::StringRef separator,
+                        mlir::Operation *site);
 // Actual definition-local references, recorded while emitting physical RTL.
 struct PhysicalVerilogLayout {
   llvm::DenseMap<mlir::Value, std::string> nets;
@@ -157,8 +166,11 @@ mlir::FailureOr<std::string> emissionMetadataJson(mlir::Attribute value,
                                                   mlir::Operation *site);
 mlir::FailureOr<std::string>
 observationSiteMetadataJson(ac::SourceObserveOp observe);
-mlir::FailureOr<std::string>
-cppObservationRunnerMetadata(HardwareEmitContext &context);
+// The record type is a parameter: the hardware and flow targets publish the
+// same observation metadata through different record types.
+mlir::FailureOr<std::string> cppObservationRunnerMetadata(
+    HardwareEmitContext &context,
+    llvm::StringRef recordType = "gfsim::RunnerObservation");
 mlir::FailureOr<std::string>
 cppObservationDescriptorTable(HardwareEmitContext &context);
 mlir::FailureOr<std::string>

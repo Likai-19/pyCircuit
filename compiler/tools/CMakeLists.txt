@@ -34,6 +34,7 @@ target_link_libraries(pycircuit-emit PRIVATE
   HWIRValidation
   GFIRDialect
   ACIRCodegen
+  ACIRSourceCompiler
   MLIRArithDialect
   MLIRFuncDialect
   MLIRParser

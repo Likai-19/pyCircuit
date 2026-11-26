@@ -49,6 +49,7 @@ if(PYC_BUILD_COMPILER_DEV)
     FinalCppNames.h
     FinalCppSourceParts.h
     FinalEmitCpp.h
+    FinalEmitFlow.h
     FinalEmitVerilog.h
     FinalSourceMap.h
     FinalVerilogSourceParts.h

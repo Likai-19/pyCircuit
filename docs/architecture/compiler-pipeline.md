@@ -18,7 +18,13 @@ source group per source unit, plus generated core/runtime glue. Generated CMake
 compiles those units separately as `pycircuit_modules`; the host driver links
 them with the shared Runtime.
 
-Runtime-only CMake exports `pycircuit::pyc6_runtime` without LLVM discovery.
+The high-level `flow` target is the one consumer that stops at the routed
+stage: `pycircuit emit <anchor> --target flow` emits a two-state, cycle-level
+C++ model of the anchor and never refines it to final hardware. See the
+[flow runtime contract](../rfcs/contracts/high-level-flow-runtime.md).
+
+Runtime-only CMake exports `pycircuit::pyc6_runtime` and
+`pycircuit::pyc_flow_runtime` without LLVM discovery.
 CompilerDev includes native compiler development targets and requires exact
 LLVM/MLIR 22.1.8.
 
@@ -30,7 +36,7 @@ ACIR → GFIR (General Flow IR) → HWIR:
 | Layer | Artifact stage | Information and consumers |
 | --- | --- | --- |
 | ACIR | Source unit | Declarations, typed hierarchy, state accesses, Methods and transactions for source analysis and routing. |
-| GFIR | Routed anchor | Resolved hierarchy and SSA, normalized Rules, logical state/candidate updates, and checked routing, availability and effect records. Saved anchors can be reloaded and verified independently. |
+| GFIR | Routed anchor | Resolved hierarchy and SSA, normalized Rules, logical state/candidate updates, and checked routing, availability and effect records. Saved anchors can be reloaded and verified independently, and the high-level `flow` target executes them as they are. |
 | HWIR | Final hardware | Physical storage instances and verified pins after logical-state refinement; the common input to the current C++ and Verilog backends. |
 
 Layer names do not require distinct spellings for every operation. Shared
@@ -58,7 +64,10 @@ Their implementations live in `lib/Conversion/ACIRToGFIR/` and
 The conversion targets have no dependency on each other or on the emitters;
 tools assemble the required pass registrations explicitly.
 
-GFIR-to-high-level-C++ and GFIR-to-DOT consumers remain future work. The current
-C++ and Verilog backends continue to consume the same verified HWIR artifact.
+GFIR-to-DOT remains future work. The high-level C++ consumer exists as the
+`flow` target: `FinalEmitFlow`, `HardwareEmitFlowDefinition` and
+`FlowEmitContext` read the routed anchor, admit what a two-state cycle-level
+model can reproduce and reject the rest before publication. The current C++
+and Verilog backends continue to consume the same verified HWIR artifact.
 Unsupported source or backend capabilities fail before output publication; see
 [known limitations](../development/known-limitations.md).

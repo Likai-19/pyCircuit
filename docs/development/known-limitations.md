@@ -45,6 +45,12 @@ shorter current System scenarios. Full platform and wheel validation remain open
 | Clocks and memory | Explicit physical clocks and standard memory leaves do not provide automatic scheduling, CDC or every historical disabled-read lifetime policy. Trusted canonical storage and memory primitives support complete Module-scope conformance bindings; this does not admit arbitrary callable primitives or Rule-body pin wiring. | Test independent domains and memory timing explicitly; add no implicit scheduling semantics. |
 | Host integration | Generated models use typed C++ DUT access and explicit clock/reset stimulation. A shared-library port C ABI and a turnkey interactive Python simulator are not provided. | Extend the existing runtime boundary only with an explicit, independently tested contract. |
 | RTL four-state tools | Verilator is two-state. Some parameterized standard-leaf designs cannot yet run as complete designs in Icarus. The depth-32 packed-record scaling probe also exceeded its Icarus elaboration resource bound; native and Verilator checks passed for that case. | Keep native and applicable four-state RTL evidence separate; close whole-design tool gaps. |
+| High-level flow target | `--target flow` executes a routed anchor as a two-state, cycle-level C++ model: one step per clock cycle, without sampling epochs or X/Z. It admits a closed System of ordinary Modules over Bits, Enum, Struct and rank-one Table values. It rejects Queue, Memory and Table leaves and externs, `ac.table.map`/`match`/`choose`/`fold`/`index`, runtime divisors, explicit System samples and more than one clock domain per module. The shared example verifier does not compare it with the hardware backends. `dma`, `memory_banks` and `timed_word_pipeline` cannot be linked to a routed anchor: execution-model selection requires final linking, and their Memory pins need the final idle carrier. | Bind Queue and Memory leaves to the flow kernel under the pyCircuit contracts, then add a flow column to `verify_example.py`. See the [flow runtime contract](../rfcs/contracts/high-level-flow-runtime.md). |
+
+A local run on 2026-11-25, not a gate or nightly entry point, executed 13 of the
+22 catalog Systems on flow; each held the same observations as the hardware C++
+target in both sampling epochs of every cycle. The other nine were rejected as
+the flow row above records.
 
 ## Coverage and engineering
 

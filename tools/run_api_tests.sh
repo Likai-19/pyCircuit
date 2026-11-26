@@ -37,6 +37,7 @@ nightly_python_tests=(
   tests/system/test_boolean_record_fields.py
   tests/system/test_source_literal_constants.py
   tests/system/test_sibling_calls_and_order.py
+  tests/system/test_flow_target.py
   tests/system/test_auto_rule_dataflow.py
   tests/system/test_four_state_frontend_system.py
   tests/system/test_four_state_runtime_unknown.py

@@ -20,6 +20,7 @@ EXPECTED_TARGETS = {
     "pycircuit-link",
     "pycircuit-emit",
     "pyc6_runtime",
+    "pyc_flow_runtime",
 }
 
 

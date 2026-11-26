@@ -29,6 +29,13 @@ emitFinalSourceMaps(mlir::ModuleOp package,
                     llvm::ArrayRef<FinalSourceMembership> membership,
                     ac::detail::EmitError emitError);
 
+// The same inventories for a package whose stage the caller has already
+// verified, such as the routed anchor loaded by the flow target.
+mlir::FailureOr<llvm::SmallVector<FinalSourceMap>>
+emitSourceMapsForVerifiedPackage(mlir::ModuleOp package,
+                                 llvm::ArrayRef<FinalSourceMembership> membership,
+                                 ac::detail::EmitError emitError);
+
 // Validate a saved map's exact native schema and canonical MLIR payloads.
 // Historical source authenticity and external file ownership are out of scope.
 mlir::LogicalResult

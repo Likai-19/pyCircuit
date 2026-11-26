@@ -293,9 +293,23 @@ function(pycircuit_add_example name)
       DEPENDS "${_final}" ${_helpers} VERBATIM)
     add_custom_target(${name}_${_target}_artifacts ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/${_target}/generated.json")
   endforeach()
+  if(PYC_EXAMPLE_RUN_TARGET STREQUAL "flow")
+    # The high-level target consumes the routed anchor of the same unit set.
+    set(_anchor "${CMAKE_CURRENT_BINARY_DIR}/anchor")
+    add_custom_command(OUTPUT "${_anchor}/anchor.json"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}"
+      COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_anchor}"
+      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" ${_execution_args} --target anchor -o "${_anchor}" --replace
+      DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
+    add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/flow/generated.json"
+      COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${CMAKE_CURRENT_BINARY_DIR}/flow"
+      COMMAND "${PYC_DRIVER}" emit "${_anchor}" --target flow -o "${CMAKE_CURRENT_BINARY_DIR}/flow" --replace
+      DEPENDS "${_anchor}/anchor.json" ${_helpers} VERBATIM)
+    add_custom_target(${name}_flow_artifacts DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/flow/generated.json")
+  endif()
   if(PYC_EXAMPLE_RUN_TARGET)
-    if(NOT PYC_EXAMPLE_RUN_TARGET MATCHES "^(cpp|verilog)$")
-      message(FATAL_ERROR "Simulation target must be cpp or verilog")
+    if(NOT PYC_EXAMPLE_RUN_TARGET MATCHES "^(cpp|verilog|flow)$")
+      message(FATAL_ERROR "Simulation target must be cpp, verilog or flow")
     endif()
     if(TARGET pycircuit_simulation_artifacts)
       message(FATAL_ERROR "Run one example directory, not the aggregate example catalog")

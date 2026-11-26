@@ -14,7 +14,8 @@ verification; similar names do not imply duplicate implementations.
 | Shared analysis and stage verification | `compiler/lib/Dialect/ACIR/` and `compiler/lib/Analysis/` |
 | ACIR → GFIR routing and GFIR → HWIR refinement | `compiler/lib/Conversion/` |
 | Source and graph transformations | `compiler/lib/Transforms/` |
-| Generated C++ or Verilog | Existing emitters in `compiler/lib/Compiler/` |
+| Generated C++, Verilog or high-level flow C++ | Existing emitters in `compiler/lib/Compiler/` |
+| Cycle-level flow kernel | `include/gfsim/flow/` and `runtime/flow/` |
 | Runtime lifecycle, scheduling or observations | `include/gfsim/` and `runtime/` |
 | Standard RTL storage leaves | `include/verilog/` |
 | Public build/install integration | Root `CMakeLists.txt`, `cmake/` and `packaging/` |
@@ -64,8 +65,10 @@ compiler/
   cmake/AddACIR.cmake            compiler-private library helper
 include/
   gfsim/                        installed Runtime headers and templates
+  gfsim/flow/                   cycle-level kernel (gfsim::flow) of the flow target
   verilog/                      installed managed storage leaves
 runtime/                        compiled Runtime implementation
+runtime/flow/                   compiled cycle-level kernel
 ```
 
 Library targets define the dependency boundaries even when they share a
@@ -89,8 +92,13 @@ remain stable; source directories do not repeat those names.
 `include/gfsim/` and `runtime/` jointly implement the Runtime component:
 one contains public headers/templates, the other compiled sources. Moving them
 into one flat folder would change include and install paths without removing a
-responsibility. Likewise, `compiler/include/` serves compiler developers while
-root `include/` serves generated-model consumers.
+responsibility. Their `flow/` subfolders are the cycle-level kernel
+`pycircuit::pyc_flow_runtime`, ported from GFSIM for the
+[`flow` target](../rfcs/contracts/high-level-flow-runtime.md); it advances one
+`Work()`/`Xfer()` step per clock cycle and shares no symbols with
+`pyc6_runtime`, while generated flow code uses that runtime's header-only
+`gfsim::Bits` values. Likewise, `compiler/include/` serves
+compiler developers while root `include/` serves generated-model consumers.
 
 `cmake/` is installed for downstream builds; `compiler/cmake/` is private to the
 native compiler build. `tools/` groups repository maintenance commands in one

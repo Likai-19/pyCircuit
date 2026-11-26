@@ -6,6 +6,20 @@ published through the repository's release workflow.
 
 ## Unreleased
 
+- Add a high-level `flow` target that executes a routed anchor as a two-state,
+  cycle-level C++ model: one step per clock cycle, without sampling epochs or
+  X/Z. `pycircuit emit <anchor> --target flow` and
+  `pycircuit run <example> --target flow --cycles N` emit one
+  `gfsim::flow::SimModule` per routed Module. The kernel is ported from
+  `LinxISA/GFSIM` at `b9c2ec27` and ships as `pycircuit::pyc_flow_runtime` in
+  the Runtime component and the wheel. Source checks, log observations and the
+  failure report follow the hardware C++ target: flow cycle k holds the
+  observations of hardware epochs 2k-1 and 2k. Queue, Memory and Table leaves,
+  externs, `ac.table.map` and explicit System samples are rejected before
+  publication. See `docs/rfcs/contracts/high-level-flow-runtime.md`.
+- Add `tests/system/test_flow_target.py` to the nightly API list. It compares
+  the flow target with the hardware C++ target per cycle.
+
 ## 6.1.0 - 2026-09-21
 
 - Ship exactly one wheel per platform. The `pycircuit-hisi` platform wheel now

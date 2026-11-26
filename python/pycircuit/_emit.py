@@ -97,17 +97,20 @@ add_custom_command(OUTPUT "${PYCIRCUIT_SIM}"
 add_custom_target(pycircuit_sim DEPENDS "${PYCIRCUIT_SIM}")
 """
         )
+    # The flow target runs on the queue-flow runtime; otherwise both C++
+    # targets build alike.
     text = """cmake_minimum_required(VERSION 3.25)
 project(PycircuitModules LANGUAGES C CXX)
 find_package(pycircuit CONFIG REQUIRED COMPONENTS Runtime)
 add_library(pycircuit_modules STATIC
 """
-    if target == "cpp":
+    if target != "verilog":
         text += "".join("  " + _cmake_quote(path) + "\n" for path in sources)
     text += """ )
 target_include_directories(pycircuit_modules PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(pycircuit_modules PUBLIC pycircuit::pyc6_runtime)
-"""
+target_link_libraries(pycircuit_modules PUBLIC pycircuit::"""
+    text += "pyc_flow_runtime" if target == "flow" else "pyc6_runtime"
+    text += ")\n"
     if target == "verilog":
         text += "find_package(verilator REQUIRED)\n"
         text += "verilate(pycircuit_modules SOURCES\n"
@@ -122,7 +125,7 @@ target_link_libraries(pycircuit_modules PUBLIC pycircuit::pyc6_runtime)
         text += "".join("  " + _cmake_quote(path) + "\n" for path in rtl_sources)
         text += "  TOP_MODULE " + _cmake_quote(root_rtl_name) + "\n"
         text += "  PREFIX Vpycircuit_modules\n  VERILATOR_ARGS --Wno-fatal)\n"
-    if simulation and target == "cpp":
+    if simulation and target != "verilog":
         text += (
             "add_executable(pycircuit_sim simulation_main.cpp)\n"
             "target_compile_features(pycircuit_sim PRIVATE cxx_std_20)\n"
@@ -152,7 +155,7 @@ def _target_files(payload: dict, target: str):
             groups[key] = {"source": owner, "files": []}
         return groups[key]["files"]
 
-    if target == "cpp":
+    if target != "verilog":
         add("pycircuit_support.hpp", payload["support_header"], "runtime-glue")
         add("pycircuit_system.hpp", payload["system_header"], "runtime-glue")
         for row in payload["source_groups"]:
@@ -181,7 +184,7 @@ def _target_files(payload: dict, target: str):
         )
     simulation = bool(
         payload.get("simulation_main")
-        if target == "cpp"
+        if target != "verilog"
         else payload.get("simulation_top")
     )
     if simulation:
@@ -204,7 +207,7 @@ def _target_files(payload: dict, target: str):
             + "\n",
             "runtime-glue",
         )
-        if target == "cpp":
+        if target != "verilog":
             add("simulation_main.cpp", payload["simulation_main"], "runtime-glue")
             add("simulation_config.json", payload["simulation_config"], "runtime-glue")
         else:
@@ -254,8 +257,8 @@ def emit_command(
     replace: bool = False,
     rtl_mode: str = "managed",
 ):
-    if target not in {"cpp", "verilog"}:
-        raise _DriverError("emit target must be cpp or verilog")
+    if target not in {"cpp", "verilog", "flow"}:
+        raise _DriverError("emit target must be cpp, verilog or flow")
     if rtl_mode not in {"managed", "physical"}:
         raise _DriverError("RTL mode must be managed or physical")
     if target != "verilog" and rtl_mode != "managed":
@@ -269,6 +272,10 @@ def emit_command(
     if destination.exists() or destination.is_symlink():
         _require_initialized_control(_paths_for(destination, fs), fs)
     helper = native_helper("emit")
+    if target == "flow":
+        return _emit_flow_from_anchor(
+            source, destination, replace=replace, filesystem=fs
+        )
     control = _paths_for(source, fs).control
     with tempfile.TemporaryDirectory(prefix="pycircuit-emit-") as temporary:
         saved = Path(temporary) / "design_top.ac"
@@ -343,3 +350,97 @@ def emit_command(
                     filesystem=fs,
                     locks=locks,
                 )
+
+
+def _emit_flow_from_anchor(
+    source: Path,
+    destination: Path,
+    *,
+    replace: bool,
+    filesystem: _PublicationFileSystem,
+) -> None:
+    """Emit the high-level flow target from one saved routed anchor.
+
+    The anchor is a managed publication input: it is validated, snapshotted
+    and read under its lock like an anchor consumed by ``link --from-anchor``.
+    """
+    from ._anchor_files import _capture_anchor, _discover_anchor_owner, _validate_anchor
+
+    fs = filesystem
+    owner, managed = _discover_anchor_owner(source)
+    paths = _paths_for(source, fs)
+    output_paths = _paths_for(destination, fs)
+    for left in (paths.destination, paths.control):
+        for right in (output_paths.destination, output_paths.control):
+            if _paths_conflict(left, right):
+                raise _DriverError("anchor input and publication output overlap")
+    with tempfile.TemporaryDirectory(prefix="pycircuit-emit-flow-") as temporary:
+        snapshot = Path(temporary).resolve() / "anchor"
+        inputs = (
+            [_PublicationInput(source, owner, _validate_anchor, _validate_anchor)]
+            if managed
+            else []
+        )
+        with _publication_lock_set(
+            inputs=inputs,
+            outputs=[_PublicationOutput(destination, _validate_emitted_bundle)],
+            filesystem=fs,
+        ) as locks:
+            if managed:
+                manifest = locks.snapshot(
+                    source, lambda path: _capture_anchor(path, snapshot)
+                )
+            else:
+                if fs.kind(paths.control) is not None:
+                    raise _DriverError(
+                        "anchor controls appeared before portable snapshot"
+                    )
+                manifest = _capture_anchor(source, snapshot)
+                if fs.kind(paths.control) is not None:
+                    raise _DriverError(
+                        "anchor controls appeared while capturing portable snapshot"
+                    )
+            if manifest["owner"] != owner:
+                raise _DriverError("anchor owner changed while capturing")
+            emitted = subprocess.run(
+                [str(native_helper("emit")), str(snapshot), "--target", "flow"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if emitted.returncode:
+                detail = " ".join((emitted.stderr or emitted.stdout).split())
+                raise _DriverError(f"native emit rejected the routed anchor: {detail}")
+            payload = json.loads(emitted.stdout)
+            if (
+                payload["entry_source"] != owner["source"]
+                or payload["entry"]["definition"] != owner["definition"]
+            ):
+                raise _DriverError("native emission does not match the anchor owner")
+            files, receipt = _target_files(payload, "flow")
+            owner = _publication_owner_generated(
+                **payload["entry_source"],
+                definition=payload["entry"]["definition"],
+                target="flow",
+            )
+
+            def build(stage: Path, files=files, receipt=receipt) -> None:
+                for relative, (text, _role) in files.items():
+                    path = stage / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text, encoding="utf-8")
+                (stage / "generated.json").write_text(
+                    json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+            return _publish_directory(
+                destination,
+                owner=owner,
+                build=build,
+                validate=_validate_emitted_bundle,
+                replace=replace,
+                filesystem=fs,
+                locks=locks,
+            )

@@ -11,13 +11,15 @@ pycircuit link --from-anchor anchor --verify-only
 pycircuit link --from-anchor anchor --target final -o design.ac
 pycircuit emit design.ac --target cpp -o cpp
 pycircuit emit design.ac --target verilog -o rtl
+pycircuit emit anchor --target flow -o flow
 ```
 
 Ordinary source link still defaults to `--target final`. An anchor reload cannot
 take source units, a new top, parameter overrides or reset-policy overrides.
-Verification accepts no output or transformation options. Both emitters continue
-to consume one verified final artifact. Direct high-level C++ emission and extern
-implementation bindings have separate contracts and are not provided here.
+Verification accepts no output or transformation options. The hardware emitters
+continue to consume one verified final artifact. The [`flow` target](../rfcs/contracts/high-level-flow-runtime.md)
+instead emits a two-state, cycle-level C++ model of the anchor itself. Extern
+implementation bindings have a separate contract and are not provided here.
 
 ## Stored authority
 

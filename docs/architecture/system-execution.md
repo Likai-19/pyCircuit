@@ -44,6 +44,7 @@ this authority; they do not recognize clock names or counter recipes.
 | C++ modules and typed DUT | Existing source-owned code generation and shared GFSIM Runtime. |
 | Generated native main | Shared SystemRunner, inferred control driving, finite runtime limits and source events. |
 | Verilog modules and simulation top | Same final IR, standard hardware leaves and managed simulation lifecycle. |
+| High-level flow modules | The routed anchor itself, executed by the ported `gfsim::flow` kernel one step per clock cycle. |
 | Generated CMake and manifest | Build a native executable, Verilator executable or Icarus image without author scaffolding. |
 
 `pycircuit run <example-directory> --target cpp|verilog --cycles N` composes the
@@ -52,6 +53,12 @@ source list fixes the dependency order and root. The selected backend requires
 only its own simulator; independent oracle tools are validation dependencies.
 Both emitted directories remain independently buildable using the installed
 Runtime package. Generated files remain outside the authored source tree.
+
+`--target flow` stops at the routed anchor and emits a two-state, cycle-level
+C++ model instead of refining to final hardware. One step is one clock cycle,
+there are no sampling epochs, and only the observations of a committed cycle
+are published. It rejects Queue, Memory and Table leaves; see the
+[flow runtime contract](../rfcs/contracts/high-level-flow-runtime.md).
 
 ## Execution and failure
 

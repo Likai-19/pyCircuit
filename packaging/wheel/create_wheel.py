@@ -40,6 +40,10 @@ RUNTIME_HEADERS = (
     "gfsim/ObservationSlot.h",
     "gfsim/SimExecutor.h",
     "gfsim/SystemRunner.h",
+    "gfsim/flow/README.md",
+    "gfsim/flow/SimModule.h",
+    "gfsim/flow/SimQueue.h",
+    "gfsim/flow/SimSystem.h",
 )
 RUNTIME_CMAKE_FILES = (
     "pycircuitConfig.cmake",
@@ -92,6 +96,11 @@ def _runtime_library(install_dir: Path) -> Path:
     return install_dir / "lib" / filename
 
 
+def _flow_runtime_library(install_dir: Path) -> Path:
+    filename = "pyc_flow_runtime.lib" if os.name == "nt" else "libpyc_flow_runtime.a"
+    return install_dir / "lib" / filename
+
+
 def _helper_suffix() -> str:
     return ".exe" if os.name == "nt" else ""
 
@@ -112,6 +121,9 @@ def _validate_toolchain_files(install_dir: Path) -> None:
     runtime = _runtime_library(install_dir)
     if not runtime.is_file():
         raise SystemExit(f"toolchain is missing the unified runtime: {runtime}")
+    flow = _flow_runtime_library(install_dir)
+    if not flow.is_file():
+        raise SystemExit(f"toolchain is missing the flow runtime: {flow}")
     for header in RUNTIME_HEADERS:
         path = install_dir / "include" / header
         if not path.is_file():

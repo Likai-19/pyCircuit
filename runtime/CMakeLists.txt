@@ -54,3 +54,43 @@ install(FILES
   "${PROJECT_SOURCE_DIR}/include/CODING_STYLE.md"
   "${PROJECT_SOURCE_DIR}/include/MODULE_TEMPLATE.md"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+
+# Queue-flow runtime consumed by the high-level `flow` target. It keeps the
+# upstream GFSIM API under gfsim::flow and shares no symbols with pyc6_runtime.
+add_library(pyc_flow_runtime STATIC
+  flow/Logger.cpp
+  flow/Reporter.cpp
+  flow/SimAssert.cpp
+  flow/SimGraph.cpp
+  flow/SimMemory.cpp
+  flow/SimSystem.cpp
+  flow/SimTestbench.cpp
+  flow/SimTrace.cpp
+)
+add_library(pycircuit::pyc_flow_runtime ALIAS pyc_flow_runtime)
+target_include_directories(pyc_flow_runtime PUBLIC
+  "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
+  "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+)
+target_compile_features(pyc_flow_runtime PUBLIC cxx_std_20)
+set_target_properties(pyc_flow_runtime PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN YES)
+install(TARGETS pyc_flow_runtime EXPORT pycircuitRuntimeTargets
+  ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(FILES
+  "${PROJECT_SOURCE_DIR}/include/gfsim/flow/Logger.h"
+  "${PROJECT_SOURCE_DIR}/include/gfsim/flow/RID.h"
+  "${PROJECT_SOURCE_DIR}/include/gfsim/flow/Reporter.h"
+  "${PROJECT_SOURCE_DIR}/include/gfsim/flow/SimAssert.h"
+  "${PROJECT_SOURCE_DIR}/include/gfsim/flow/SimMemory.h"
+  "${PROJECT_SOURCE_DIR}/include/gfsim/flow/SimModule.h"
+  "${PROJECT_SOURCE_DIR}/include/gfsim/flow/SimQueue.h"
+  "${PROJECT_SOURCE_DIR}/include/gfsim/flow/SimSystem.h"
+  "${PROJECT_SOURCE_DIR}/include/gfsim/flow/SimTestbench.h"
+  "${PROJECT_SOURCE_DIR}/include/gfsim/flow/SimTrace.h"
+  "${PROJECT_SOURCE_DIR}/include/gfsim/flow/README.md"
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gfsim/flow")

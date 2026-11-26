@@ -33,7 +33,9 @@ pycircuit run examples/hello_counter --target verilog --cycles 5
 ```
 
 The two commands generate their own simulation harnesses. No C++ driver, RTL
-testbench or runtime configuration needs to be authored.
+testbench or runtime configuration needs to be authored. `--target flow` adds a
+two-state, cycle-level C++ engine with one step per clock cycle; the
+[hello counter tutorial](tutorial.md) shows its output.
 
 ## Compile and emit
 

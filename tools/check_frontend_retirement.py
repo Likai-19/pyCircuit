@@ -338,6 +338,12 @@ def scan_install(root: Path) -> list[str]:
         for path in files
     ):
         failures.append("installed pyc6_runtime library is missing")
+    if not any(
+        path.name.startswith("libpyc_flow_runtime.")
+        or path.name == "pyc_flow_runtime.lib"
+        for path in files
+    ):
+        failures.append("installed pyc_flow_runtime library is missing")
     return failures
 
 

@@ -86,6 +86,11 @@ Each cycle contains low and high sampling epochs, so both runs log
 `.pycircuit_out/run/hello_counter/`. Verilog execution requires Verilator.
 Use `--toolchain /absolute/path/to/install` when selecting an external toolchain.
 
+`--target flow` runs the same System as a two-state, cycle-level C++ model: one
+step per clock cycle and no sampling epochs, so it logs `0, 1, 2, 3, 4`. It
+executes the routed anchor and rejects Queue, Memory and Table leaves; see the
+[flow runtime contract](docs/rfcs/contracts/high-level-flow-runtime.md).
+
 See the [quickstart](docs/getting-started/quickstart.md) for explicit compile/link/
 emit commands and the [tutorial](docs/getting-started/tutorial.md) for inspecting
 and running the generated artifacts.

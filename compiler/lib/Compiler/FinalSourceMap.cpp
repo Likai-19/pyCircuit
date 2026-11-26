@@ -350,6 +350,14 @@ emitFinalSourceMaps(ModuleOp package,
                     ac::detail::EmitError emitError) {
   if (!package || failed(ac::verifyHardwarePackage(package)))
     return emitError() << "final source maps require verified hardware IR";
+  return emitSourceMapsForVerifiedPackage(package, membership, emitError);
+}
+
+FailureOr<SmallVector<FinalSourceMap>> emitSourceMapsForVerifiedPackage(
+    ModuleOp package, ArrayRef<FinalSourceMembership> membership,
+    ac::detail::EmitError emitError) {
+  if (!package)
+    return emitError() << "source-map emission requires a package";
   auto units = ac::collectFinalSourceUnits(package, emitError);
   if (failed(units))
     return failure();

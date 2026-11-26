@@ -70,6 +70,11 @@ The exported target is `pycircuit::pyc6_runtime`, backed by
 `libpyc6_runtime`. It carries runtime headers and libraries only and does not
 search for LLVM/MLIR.
 
+The same component exports `pycircuit::pyc_flow_runtime`, backed by
+`libpyc_flow_runtime`: the cycle-level kernel that the
+[`flow` target](../rfcs/contracts/high-level-flow-runtime.md) generates code
+against.
+
 ## Compiler developer component
 
 Compiler authors can consume the exported native compiler targets using:

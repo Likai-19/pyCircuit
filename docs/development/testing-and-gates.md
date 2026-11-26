@@ -15,7 +15,11 @@ their existing numerical, timing, rejection and rollback oracles. Migrating an
 obsolete source spelling is separate from repairing a compiler failure.
 
 High-level simulation, incremental evaluation and visualization are separate
-extensions. General parameterization and Module families are authoring-capacity
+extensions. The first high-level piece exists as the
+[`flow` target](../rfcs/contracts/high-level-flow-runtime.md), which runs a
+routed anchor one step per clock cycle; its nightly owner
+`tests/system/test_flow_target.py` compares it with the hardware C++ target.
+General parameterization and Module families are authoring-capacity
 gaps; passing a smaller supported design does not establish those capabilities.
 Large retained regressions that exceed an analysis limit remain failures or
 explicitly unverified cases, not evidence that an algorithm, width or scenario

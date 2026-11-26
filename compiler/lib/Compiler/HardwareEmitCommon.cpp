@@ -619,6 +619,52 @@ buildObservationPlan(HardwareEmitContext &context) {
   return plan;
 }
 } // namespace
+
+FailureOr<EmitNames> computeEmitNames(ac::HardwareAnalysis &analysis,
+                                      ac::ModuleOp definition) {
+  Operation *site = definition;
+  auto symbol = definition.getSymName();
+  auto q = qualified(symbol, site, "::");
+  auto r = qualified(symbol, site, "_");
+  if (failed(q) || failed(r))
+    return failure();
+  SmallVector<StringRef> pieces;
+  StringRef(*q).split(pieces, "::");
+  EmitNames names;
+  names.cppQualified = "::" + *q;
+  names.cppClass = pieces.back().str();
+  names.cppNamespace = q->substr(0, q->size() - pieces.back().size());
+  if (names.cppNamespace.ends_with("::"))
+    names.cppNamespace.resize(names.cppNamespace.size() - 2);
+  // Source identifiers beginning with pyc_ are encoded by the shared
+  // legalizer. Generated symbols live in that disjoint, non-hex subdomain.
+  names.cppFamilyClass = "pyc_family_" + names.cppClass;
+  names.cppFamilyQualified =
+      "::" + (names.cppNamespace.empty() ? "" : names.cppNamespace + "::") +
+      names.cppFamilyClass;
+  names.rtl = "ac_" + *r;
+  auto owner = sourceOwnerComponents(definition.getSourceOwner(),
+                                     [&] { return site->emitOpError(); });
+  if (failed(owner))
+    return failure();
+  auto header = sourcePathName(owner->filePath, ".hpp",
+                               [&] { return site->emitOpError(); });
+  auto source = sourcePathName(owner->filePath, ".cpp",
+                               [&] { return site->emitOpError(); });
+  auto v = sourcePathName(owner->filePath, ".v",
+                          [&] { return site->emitOpError(); });
+  if (failed(header) || failed(source) || failed(v))
+    return failure();
+  names.header = *header;
+  names.source = *source;
+  names.verilog = *v;
+  return names;
+}
+FailureOr<std::string> qualifiedHardwareSymbol(StringRef symbol,
+                                               StringRef separator,
+                                               Operation *site) {
+  return qualified(symbol, site, separator);
+}
 HardwareEmitContext::HardwareEmitContext(ModuleOp package,
                                          ac::HardwareAnalysis &analysis,
                                          bool physical)
@@ -1033,41 +1079,10 @@ LogicalResult HardwareEmitContext::prepareImpl(bool allowSourceChecks) {
   }
   for (auto definition : analysis.getDefinitions()) {
     Operation *site = definition;
-    auto symbol = definition.getSymName();
-    auto q = qualified(symbol, site, "::");
-    auto r = qualified(symbol, site, "_");
-    if (failed(q) || failed(r))
+    auto computed = computeEmitNames(analysis, definition);
+    if (failed(computed))
       return failure();
-    SmallVector<StringRef> pieces;
-    StringRef(*q).split(pieces, "::");
-    EmitNames names;
-    names.cppQualified = "::" + *q;
-    names.cppClass = pieces.back().str();
-    names.cppNamespace = q->substr(0, q->size() - pieces.back().size());
-    if (names.cppNamespace.ends_with("::"))
-      names.cppNamespace.resize(names.cppNamespace.size() - 2);
-    // Source identifiers beginning with pyc_ are encoded by the shared
-    // legalizer. Generated symbols live in that disjoint, non-hex subdomain.
-    names.cppFamilyClass = "pyc_family_" + names.cppClass;
-    names.cppFamilyQualified =
-        "::" + (names.cppNamespace.empty() ? "" : names.cppNamespace + "::") +
-        names.cppFamilyClass;
-    names.rtl = "ac_" + *r;
-    auto owner = sourceOwnerComponents(definition.getSourceOwner(),
-                                       [&] { return site->emitOpError(); });
-    if (failed(owner))
-      return failure();
-    auto header = sourcePathName(owner->filePath, ".hpp",
-                                 [&] { return site->emitOpError(); });
-    auto source = sourcePathName(owner->filePath, ".cpp",
-                                 [&] { return site->emitOpError(); });
-    auto v = sourcePathName(owner->filePath, ".v",
-                            [&] { return site->emitOpError(); });
-    if (failed(header) || failed(source) || failed(v))
-      return failure();
-    names.header = *header;
-    names.source = *source;
-    names.verilog = *v;
+    EmitNames names = std::move(*computed);
     if (failed(reserveCppName(names.cppQualified, site)) ||
         failed(reserveCppName(names.cppFamilyQualified, site)))
       return failure();
@@ -2014,21 +2029,21 @@ observationSiteMetadataJson(ac::SourceObserveOp observe) {
            builder.getNamedAttr("ordinal", identity.get("ordinal"))}),
       observe);
 }
-FailureOr<std::string>
-cppObservationRunnerMetadata(HardwareEmitContext &context) {
+FailureOr<std::string> cppObservationRunnerMetadata(HardwareEmitContext &context,
+                                                    StringRef recordType) {
   auto plan = buildObservationPlan(context);
   auto root = observationRoot(context);
   if (failed(plan) || failed(root))
     return failure();
   std::string text;
   llvm::raw_string_ostream out(text);
-  out << "inline std::span<const gfsim::RunnerObservation> "
-         "pyc_observation_metadata() {\n";
+  out << "inline std::span<const " << recordType
+     << "> pyc_observation_metadata() {\n";
   if (plan->occurrences.empty()) {
     out << "  return {};\n}\n";
     return text;
   }
-  out << "  static const gfsim::RunnerObservation entries[] = {\n";
+  out << "  static const " << recordType << " entries[] = {\n";
   for (const auto &entry : plan->occurrences) {
     auto observe = cast<ac::SourceObserveOp>(entry.site.op);
     auto identity = observe->getAttrOfType<DictionaryAttr>("ac.observation_id");

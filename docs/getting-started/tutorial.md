@@ -20,6 +20,12 @@ Each clock cycle has two sampling epochs. Both engines log the old-state
 sequence `0, 0, 1, 1, 2, 2, 3, 3, 4, 4` and terminate at epoch 10. Source checks
 run before any state commit, and observations publish only after success.
 
+`--target flow` is a third engine for the same System. It executes the routed
+anchor as a two-state, cycle-level C++ model with one step per clock cycle, so
+it logs `0, 1, 2, 3, 4` and terminates at cycle 5. It has no sampling epochs and
+no X/Z values, and it rejects Queue, Memory and Table leaves; see the
+[flow runtime contract](../rfcs/contracts/high-level-flow-runtime.md).
+
 ## Inspect the generated closure
 
 The default build directory is `.pycircuit_out/run/hello_counter/`:

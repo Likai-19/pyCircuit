@@ -2,10 +2,14 @@
 // Emit source-owned modules from verified final ACIR. Publication is
 // transactional in the Python driver; this transport writes nothing before
 // complete success.
+#include "Compiler/AnchorArtifact.h"
 #include "Compiler/FinalCppNames.h"
 #include "Compiler/FinalCppSourceParts.h"
+#include "Compiler/FinalEmitFlow.h"
 #include "Compiler/FinalSourceMap.h"
 #include "Compiler/FinalVerilogSourceParts.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
@@ -38,7 +42,9 @@ std::string attributeText(Attribute attr) {
 
 int main(int argc, char **argv) {
   DialectRegistry dialects;
-  dialects.insert<acir::ac::ACIRDialect, acir::gfir::GFIRDialect>();
+  // A saved anchor retains its source interfaces, which may declare Methods.
+  dialects.insert<acir::ac::ACIRDialect, acir::gfir::GFIRDialect,
+                  mlir::arith::ArithDialect, mlir::func::FuncDialect>();
   MLIRContext context(dialects);
   context.loadAllAvailableDialects();
   auto emitError = [&] { return mlir::emitError(UnknownLoc::get(&context)); };
@@ -69,20 +75,36 @@ int main(int argc, char **argv) {
     else
       optionsValid = false;
   }
-  if (!optionsValid || (target != "cpp" && target != "verilog") ||
+  if (!optionsValid ||
+      (target != "cpp" && target != "verilog" && target != "flow") ||
       (format != "json" && format != "source") ||
       (rtlMode != "managed" && rtlMode != "physical") ||
-      (target != "verilog" && rtlMode != "managed")) {
+      (target != "verilog" && rtlMode != "managed") ||
+      (target == "flow" && format != "json")) {
     llvm::errs() << "usage: pycircuit-emit FINAL.ac --target cpp|verilog "
-                    "[--format json|source] [--rtl-mode managed|physical]\n";
+                    "[--format json|source] [--rtl-mode managed|physical]\n"
+                    "       pycircuit-emit ANCHOR_DIR --target flow\n";
     return 2;
   }
   bool physical = rtlMode == "physical";
-  auto package = parseSourceFile<ModuleOp>(argv[1], &context);
-  if (!package || failed(mlir::verify(*package)))
-    return 1;
+  // The flow target consumes a saved routed anchor: the anchor loader
+  // assembles and verifies it. Both hardware targets consume one verified
+  // final design.
+  const bool flow = target == "flow";
+  mlir::FailureOr<acir::compiler::LoadedAnchor> anchor;
+  mlir::OwningOpRef<mlir::ModuleOp> parsed;
+  if (flow) {
+    anchor = acir::compiler::loadVerifiedAnchor(argv[1], context, emitError);
+    if (failed(anchor))
+      return 1;
+  } else {
+    parsed = mlir::parseSourceFile<mlir::ModuleOp>(argv[1], &context);
+    if (!parsed || failed(mlir::verify(*parsed)))
+      return 1;
+  }
+  mlir::OwningOpRef<mlir::ModuleOp> &package = flow ? anchor->package : parsed;
   acir::ac::HardwareAnalysis analysis(*package);
-  if (failed(analysis.verify()))
+  if (!flow && failed(analysis.verify()))
     return 1;
   if (format == "source") {
     std::string text;
@@ -204,7 +226,8 @@ int main(int argc, char **argv) {
     });
   }
   result["system_samples"] = std::move(sampleRows);
-  result["needs_four_state"] = needsFourState;
+  // The flow target is two-state by construction.
+  result["needs_four_state"] = !flow && needsFourState;
   auto units = acir::ac::collectFinalSourceUnits(*package, emitError);
   if (failed(units))
     return 1;
@@ -214,7 +237,36 @@ int main(int argc, char **argv) {
     membershipIndices.try_emplace(unit.owner, memberships.size());
     memberships.push_back({unit.owner, {}});
   }
-  if (target == "cpp") {
+  if (target == "flow") {
+    auto parts = acir::compiler::emitFlowSourceParts(*package, analysis);
+    if (failed(parts))
+      return 1;
+    llvm::json::Array groups;
+    for (const auto &group : parts->sourceGroups) {
+      auto found = membershipIndices.find(group.sourceOwner);
+      if (found == membershipIndices.end()) {
+        emitError() << "flow source group has no final SourceOwner";
+        return 1;
+      }
+      auto &member = memberships[found->second];
+      member.generatedFiles.push_back(group.headerPath);
+      member.generatedFiles.push_back(group.sourcePath);
+      groups.emplace_back(llvm::json::Object{
+          {"source", sourceOwner(group.sourceOwner)},
+          {"header_path", group.headerPath},
+          {"source_path", group.sourcePath},
+          {"header", group.header},
+          {"implementation", group.source}});
+    }
+    result["support_header"] = parts->supportHeader;
+    result["system_header"] = parts->systemHeader;
+    if (!parts->simulationMain.empty())
+      result["simulation_main"] = parts->simulationMain;
+    result["simulation_config"] = parts->simulationConfig;
+    result["source_check_count"] = parts->sourceCheckCount;
+    result["root_cpp_name"] = parts->rootCppName;
+    result["source_groups"] = std::move(groups);
+  } else if (target == "cpp") {
     auto parts = acir::compiler::emitCppSourceParts(*package, analysis);
     if (failed(parts))
       return 1;
@@ -289,8 +341,10 @@ int main(int argc, char **argv) {
     }
     result["port_availability"] = std::move(*ports);
   }
-  auto maps =
-      acir::compiler::emitFinalSourceMaps(*package, memberships, emitError);
+  auto maps = flow ? acir::compiler::emitSourceMapsForVerifiedPackage(
+                        *package, memberships, emitError)
+                   : acir::compiler::emitFinalSourceMaps(
+                        *package, memberships, emitError);
   if (failed(maps))
     return 1;
   llvm::json::Array rows;

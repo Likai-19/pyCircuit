@@ -31,7 +31,8 @@
         "pycircuit-source-unit",
         "pycircuit-link",
         "pycircuit-emit",
-        "pyc6_runtime"
+        "pyc6_runtime",
+        "pyc_flow_runtime"
       ]
     }
   ]

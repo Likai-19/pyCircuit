@@ -43,11 +43,14 @@ target_include_directories(ACIRSourceCompiler PUBLIC
 add_acir_library(ACIRCodegen SOURCES
   FinalCppNames.cpp
   FinalEmitCpp.cpp
+  FinalEmitFlow.cpp
   FinalEmitVerilog.cpp
   FinalSourceMap.cpp
+  FlowEmitContext.cpp
   HardwareEmitCommon.cpp
   HardwareEmitCppChecks.cpp
   HardwareEmitCppDefinition.cpp
+  HardwareEmitFlowDefinition.cpp
   HardwareEmitVerilogFaults.cpp
   HardwareEmitVerilogDefinition.cpp
   LINK_LIBRARIES ACIRDialect ACIRAnalysis HWIRValidation MLIRParser

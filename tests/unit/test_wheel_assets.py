@@ -110,6 +110,8 @@ def _runtime_prefix(tmp_path: Path) -> Path:
     (prefix / "lib").mkdir()
     library = "pyc6_runtime.lib" if os.name == "nt" else "libpyc6_runtime.a"
     (prefix / "lib" / library).write_bytes(b"runtime fixture\n")
+    flow = "pyc_flow_runtime.lib" if os.name == "nt" else "libpyc_flow_runtime.a"
+    (prefix / "lib" / flow).write_bytes(b"flow runtime fixture\n")
     shutil.copytree(ROOT / "include/gfsim", prefix / "include/gfsim")
     cmake = prefix / "share/pycircuit/cmake"
     cmake.mkdir(parents=True)

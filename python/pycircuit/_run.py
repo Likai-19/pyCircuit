@@ -95,9 +95,9 @@ def run_command(
         raise _DriverError("cycles must be positive and fit the finite runtime limit")
     if workers <= 0 or timeout <= 0:
         raise _DriverError("workers and timeout must be positive")
-    if target == "verilog" and workers != 1:
+    if target != "cpp" and workers != 1:
         raise _DriverError(
-            "workers selects native simulation threads; use one for Verilog"
+            "workers selects native simulation threads; use one for Verilog and flow"
         )
     directory = Path(source).resolve()
     if not (directory / "CMakeLists.txt").is_file():
@@ -268,11 +268,16 @@ def run_command(
     if sample_rows and cycles is not None:
         raise _DriverError("--cycles is not allowed with finite System samples")
     effective_cycles = 10 if cycles is None else cycles
-    expected_epochs = len(sample_rows) if sample_rows else 2 * effective_cycles
+    # One flow step is a whole clock cycle; the sampled targets take two
+    # sampling epochs per cycle.
+    epochs_per_cycle = 1 if target == "flow" else 2
+    expected_epochs = (
+        len(sample_rows) if sample_rows else epochs_per_cycle * effective_cycles
+    )
     reset_semantics = receipt.get("reset_semantics", "strict")
     if reset_semantics not in ("strict", "if_one"):
         raise _DriverError("generated reset semantics are invalid")
-    required = "simulation_main.cpp" if target == "cpp" else "simulation_top.sv"
+    required = "simulation_top.sv" if target == "verilog" else "simulation_main.cpp"
     if required not in {row["path"] for row in receipt["files"]}:
         raise _DriverError(
             "run requires a source @system root; a module emits a reusable design"
@@ -305,11 +310,13 @@ def run_command(
     )
     arguments = ["--workers", str(workers)] if target == "cpp" else []
     if not sample_rows:
-        if target == "cpp":
-            arguments = ["--cycles", str(effective_cycles), *arguments]
-        else:
+        if target == "verilog":
             arguments = [f"+cycles={effective_cycles}"]
-    simulator = {"backend": "cpp" if target == "cpp" else "verilator"}
+        else:
+            arguments = ["--cycles", str(effective_cycles), *arguments]
+    simulator = {
+        "backend": {"cpp": "cpp", "verilog": "verilator", "flow": "flow"}[target]
+    }
     candidates = [executable]
     backend_receipt = Path(str(executable) + ".backend.json")
     if target == "verilog" and backend_receipt.is_file():
@@ -335,7 +342,8 @@ def run_command(
         "sampling_epochs": expected_epochs,
         "executable": str(executable),
     }
-    candidates.extend(sorted(installed.glob("lib*/*pyc6_runtime*")))
+    runtime_pattern = "*pyc_flow_runtime*" if target == "flow" else "*pyc6_runtime*"
+    candidates.extend(sorted(installed.glob(f"lib*/{runtime_pattern}")))
     candidates.append(generated / "generated.json")
     for item in receipt["files"]:
         relative = Path(item["path"])

@@ -2,10 +2,11 @@
 
 The native compiler has a verified boundary between source transactions and
 physical storage refinement. Both stages use ACIR and the existing module graph.
-Public link produces hardware final by default, and both current emitters consume
-that same final artifact. The optional [saved-anchor workflow](saved-anchor.md)
-publishes and reloads the routed boundary independently. A high-level emitter and
-general extern implementation bindings remain separate work.
+Public link produces hardware final by default, and both hardware emitters
+consume that same final artifact. The optional [saved-anchor workflow](saved-anchor.md)
+publishes and reloads the routed boundary independently, and the high-level
+[`flow` target](../rfcs/contracts/high-level-flow-runtime.md) consumes that
+boundary as it is. General extern implementation bindings remain separate work.
 
 ## Stages and entrypoints
 
