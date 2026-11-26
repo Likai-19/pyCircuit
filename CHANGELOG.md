@@ -20,6 +20,8 @@ published through the repository's release workflow.
 - Support pure `ac.table.map` regions in flow. Fixed-point Module roots can
   run in timing mode with the external word-memory adapter, including the
   RV32I Core example.
+- In flow, feed single-use scalar broadcasts directly to Table maps and
+  compare committed state directly in the fixed-point memory bridge.
 - Add `tests/system/test_flow_target.py` to the nightly API list. It compares
   the flow target with the hardware C++ target per cycle.
 

@@ -351,11 +351,31 @@ private:
       return failure();
 
     llvm::SmallVector<std::string> operands;
-    for (Value operand : map->getOperands()) {
+    llvm::SmallVector<bool> broadcast;
+    for (auto [index, operand] : llvm::enumerate(map->getOperands())) {
+      auto splat = index < map.getTables().size()
+                       ? operand.getDefiningOp<ac::TableSplatOp>()
+                       : ac::TableSplatOp();
+      bool scalarBroadcast =
+          splat && operand.hasOneUse() &&
+          !isa<ac::TableType>(splat.getInput().getType());
+      if (scalarBroadcast)
+        operand = splat.getInput();
       auto expression = value(operand);
       if (failed(expression))
         return failure();
+      if (scalarBroadcast) {
+        // Capture the scalar at the original operand evaluation point.
+        auto type = context.type(operand.getType(), map);
+        if (failed(type))
+          return failure();
+        std::string name = "pyc_v" + std::to_string(next_++);
+        out << "    [[maybe_unused]] const " << *type << ' ' << name << " = "
+            << *expression << ";\n";
+        *expression = std::move(name);
+      }
       operands.push_back(std::move(*expression));
+      broadcast.push_back(scalarBroadcast);
     }
     for (Value result : map.getResults()) {
       auto type = context.type(result.getType(), map);
@@ -383,9 +403,10 @@ private:
     for (auto [index, argument] :
          llvm::enumerate(body.getArguments().drop_front())) {
       auto &expression = operands[index];
-      expressions_[argument] = index < map.getTables().size()
-                                   ? "(" + expression + ")" + subscripts
-                                   : std::move(expression);
+      expressions_[argument] =
+          index < map.getTables().size() && !broadcast[index]
+              ? "(" + expression + ")" + subscripts
+              : std::move(expression);
     }
     auto yield = cast<ac::YieldOp>(body.getTerminator());
     for (auto [result, element] :
@@ -808,6 +829,9 @@ LogicalResult emitHardwareFlowDefinition(FlowEmitContext &context,
           << facts.inputMembers[index] << "{};\n";
   for (auto [type, member] : llvm::zip(facts.outputTypes, facts.outputMembers))
     out << "  " << type << ' ' << member << "{};\n";
+  if (definition == context.root && context.committedState)
+    out << "  const auto &pyc_committed_state() const { return "
+        << context.committedState->member << "_q; }\n";
 
   out << "  void Build() override {\n    SetObjectCapacity("
       << facts.children.size() << ");\n";

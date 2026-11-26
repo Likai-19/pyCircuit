@@ -473,8 +473,11 @@ LogicalResult emitEnum(FlowEmitContext &context, ac::EnumOp declaration,
   StringRef(*name).split(parts, "::");
   for (std::size_t index = 0; index + 1 < parts.size(); ++index)
     out << "namespace " << parts[index] << " {\n";
-  out << "struct " << parts.back() << " { gfsim::Bits<"
-      << declaration.getWidth().getCanonicalValue() << "> code{}; };\n";
+  out << "struct " << parts.back() << " {\n  gfsim::Bits<"
+      << declaration.getWidth().getCanonicalValue() << "> code{};\n"
+      << "  bool operator==(const struct " << parts.back()
+      << " &) const = default;\n"
+      << "};\n";
   out << "template <class Visitor>\nvoid pyc_for_each_bits(" << parts.back()
       << " &value, Visitor &visit) { visit(value.code); }\n";
   for (std::size_t index = 0; index + 1 < parts.size(); ++index)
@@ -519,7 +522,9 @@ LogicalResult emitRecord(FlowEmitContext &context, ac::StructOp record,
     out << "  " << *fieldType << ' ' << *member << "{};\n";
     members.push_back(std::move(*member));
   }
-  out << "};\ntemplate <class Visitor>\nvoid pyc_for_each_bits(" << parts.back()
+  out << "  bool operator==(const struct " << parts.back()
+      << " &) const = default;\n"
+      << "};\ntemplate <class Visitor>\nvoid pyc_for_each_bits(" << parts.back()
       << " &value, Visitor &visit) {\n  using ::pyc_for_each_bits;\n";
   for (const auto &member : members)
     out << "  pyc_for_each_bits(value." << member << ", visit);\n";
@@ -564,8 +569,11 @@ LogicalResult emitDut(FlowEmitContext &context, llvm::raw_ostream &out) {
   llvm::interleaveComma(
       root.outputMembers, out,
       [&](const std::string &member) { out << "root_->" << member; });
-  out << "}; }\n"
-       << "  // Evaluate without stepping or publishing observations.\n"
+  out << "}; }\n";
+  if (context.committedState)
+    out << "  const auto &committed_state() const { return "
+           "root_->pyc_committed_state(); }\n";
+  out << "  // Evaluate without stepping or publishing observations.\n"
        << "  bool evaluate(bool check) {\n"
        << "    root_->Work();\n"
        << "    if (check) root_->pyc_publish_failure();\n"
@@ -601,9 +609,7 @@ emitFlowSourceParts(ModuleOp routed, ac::HardwareAnalysis &analysis) {
   FinalCppSourceParts parts;
   parts.rootCppName = root.type;
   parts.rootHeaderPath = context.rootNames().header;
-  if (auto protocol =
-          routed->getAttrOfType<StringAttr>("ac.execution_protocol");
-      protocol && protocol.getValue() == "clocked_fixedpoint_v1") {
+  if (context.committedState) {
     auto portMap = context.hardware.rootPortMap(/*rtl=*/false);
     if (failed(portMap))
       return failure();

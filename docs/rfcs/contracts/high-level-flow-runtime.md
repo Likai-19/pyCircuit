@@ -46,6 +46,8 @@ the declaration and retains its timing descriptor in the anchor. Flow
 emits a port map with that descriptor. With `--memory`, the host drives
 the Module through the declared blocking word-memory interface. Queries
 evaluate Work without committing, and each tick advances one complete cycle.
+The bridge reads the validated committed state directly and compares typed
+snapshots across a tick.
 The memory configuration supplies the cycle limit. Functional idle-cycle
 skipping and typed request streams remain outside the flow execution model.
 
@@ -100,7 +102,7 @@ extents must be concrete.
 | Struct and Enum create/get/convert | Field access and code comparison. |
 | `table.create`, `table.splat`, identity `table.view`, `table.read` | Array construction and indexing. |
 | `table.get` | A rank-one Table. An out-of-range index reads a zero value and returns a false in-range flag. |
-| `table.map` | Evaluate the pure region once per row-major element, binding its ordinal, input elements and captures. Each yield supplies one element of its corresponding result Table. |
+| `table.map` | Evaluate the pure region once per row-major element, binding its ordinal, input elements and captures. A single-use scalar broadcast supplies the same captured value directly to each element. Each yield supplies one element of its corresponding result Table. |
 | `value.merge` | Whole values, or one top-level Struct field per row. The first row on a true path wins. |
 | `value.require` | `path ? availability : 1`. The payload is a source-use reference and is not evaluated. |
 

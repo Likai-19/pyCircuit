@@ -153,6 +153,18 @@ template <class T> std::string encode(T value) {
   return text;
 }
 
+std::string encode(std::string bits) { return bits; }
+
+template <class Dut> decltype(auto) read_committed_state(Dut &dut) {
+  if constexpr (requires { dut.committed_state(); }) {
+    return dut.committed_state();
+  } else {
+    // An explicitly selected older toolchain emits only the sampled output.
+    dut.evaluate(false);
+    return encode(dut.sample().@STATE@);
+  }
+}
+
 int main() {
   try {
     pyc_dut dut;
@@ -160,8 +172,7 @@ int main() {
     dut.system().Reset();
     for (std::string command; std::cin >> command;) {
       if (command == "S") {
-        dut.evaluate(false);
-        std::cout << encode(dut.sample().@STATE@) << std::endl;
+        std::cout << encode(read_committed_state(dut)) << std::endl;
         continue;
       }
       if (command != "Q" && command != "R" && command != "T")
@@ -179,18 +190,16 @@ int main() {
         continue;
       }
 
-      dut.evaluate(false);
-      const auto before = encode(dut.sample().@STATE@);
+      const auto before = read_committed_state(dut);
       if (!dut.step()) {
-        std::cout << "FAIL " << before << std::endl;
+        std::cout << "FAIL " << encode(before) << std::endl;
         return 0;
       }
       const auto pins = encode(dut.sample().@PACKET@);
       inputs.@RST@ = pyc_false;
       dut.drive(inputs);
-      dut.evaluate(false);
-      std::cout << pins << ' ' << (before == encode(dut.sample().@STATE@))
-                << std::endl;
+      const bool unchanged = before == read_committed_state(dut);
+      std::cout << pins << ' ' << unchanged << std::endl;
       dut.take_events();
     }
     return 0;

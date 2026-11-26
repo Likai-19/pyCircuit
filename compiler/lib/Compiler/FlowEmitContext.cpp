@@ -182,6 +182,21 @@ LogicalResult FlowEmitContext::prepare() {
   llvm::SetVector<ac::ModuleOp> visited, active;
   if (failed(collect(root, visited, active)))
     return failure();
+  if (auto protocol = package->getAttrOfType<StringAttr>("ac.execution_protocol");
+      protocol && protocol.getValue() == "clocked_fixedpoint_v1") {
+    const auto &states = rootDefinition().states;
+    auto ordinal =
+        package->getAttrOfType<IntegerAttr>("ac.execution_state_output");
+    auto yield = cast<ac::YieldOp>(root.getBody().front().getTerminator());
+    if (!ordinal || ordinal.getValue().getActiveBits() > 64)
+      return root.emitOpError("fixed-point flow requires a state output ordinal");
+    uint64_t index = ordinal.getValue().getZExtValue();
+    if (index >= yield.getValues().size() || states.size() != 1 ||
+        yield.getValues()[index] != cast<gfir::StateOp>(states.front().op).getQ())
+      return root.emitOpError(
+          "fixed-point flow state output must be the sole root state Q");
+    committedState = &states.front();
+  }
   auto plan = observationEmissionPlan(hardware);
   if (failed(plan))
     return failure();

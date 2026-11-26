@@ -104,6 +104,8 @@ public:
   // the hardware emitters and does not depend on final-stage verification.
   HardwareEmitContext hardware;
   ac::ModuleOp root;
+  // Present only when the fixed-point root's state result is its committed Q.
+  const FlowState *committedState = nullptr;
   std::optional<ObservationEmissionPlan> observations;
 
 private:
