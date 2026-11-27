@@ -38,6 +38,14 @@ struct FlowChild {
   uint64_t observationBase = 0;     // descriptor base of this child's subtree
 };
 
+// One routed FIFO whose committed queue is owned by this definition.
+struct FlowQueue {
+  mlir::Operation *op; // ac.instance
+  std::string name, member, payload;
+  uint64_t depth;
+  bool downstreamPop;
+};
+
 // Facts of one routed definition that the flow target has admitted.
 struct FlowDefinition {
   mlir::Operation *op; // ac.module
@@ -47,6 +55,7 @@ struct FlowDefinition {
   std::vector<std::string> outputMembers, outputTypes; // yield results
   std::vector<FlowState> states;
   std::vector<FlowChild> children;
+  std::vector<FlowQueue> queues;
   int64_t clockInput = -1, resetInput = -1; // ac.domain_inputs ordinals
 };
 
@@ -111,6 +120,8 @@ public:
 private:
   mlir::LogicalResult admit(ac::ModuleOp definition);
   mlir::LogicalResult admitOperation(mlir::Operation *op);
+  mlir::LogicalResult admitQueue(ac::InstanceOp queue, FlowDefinition &facts,
+                                 mlir::Block &block);
   mlir::LogicalResult collect(ac::ModuleOp definition,
                               llvm::SetVector<ac::ModuleOp> &visited,
                               llvm::SetVector<ac::ModuleOp> &active);

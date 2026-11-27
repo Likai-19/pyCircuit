@@ -53,6 +53,7 @@ publication and interface-only consumer compilation.
 ```sh
 pycircuit run examples/queue_rule_pipeline --target cpp --cycles 12
 pycircuit run examples/queue_rule_pipeline --target verilog --cycles 12
+pycircuit run examples/queue_rule_pipeline --target flow --cycles 12
 ```
 
 For the existing C++ workers 1/2 and RTL comparison:

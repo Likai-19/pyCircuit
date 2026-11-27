@@ -106,6 +106,9 @@ public:
     for (const FlowChild &child : facts.children)
       if (failed(materialize(child.op)))
         return failure();
+    for (const FlowQueue &queue : facts.queues)
+      if (failed(prepareQueue(queue)))
+        return failure();
     return success();
   }
 
@@ -113,10 +116,28 @@ public:
     auto found = expressions_.find(result);
     if (found != expressions_.end())
       return found->second;
+    if (auto argument = dyn_cast<BlockArgument>(result)) {
+      if (auto rule = dyn_cast<ac::RuleOp>(argument.getOwner()->getParentOp())) {
+        if (argument.getArgNumber() >= rule.getCaptures().size())
+          return rule.emitOpError() << "Rule captures and arguments disagree";
+        auto capture = value(rule.getCaptures()[argument.getArgNumber()]);
+        if (failed(capture))
+          return failure();
+        expressions_[result] = std::move(*capture);
+        return expressions_.lookup(result);
+      }
+    }
     auto *op = result.getDefiningOp();
     if (!op)
       return block.getParentOp()->emitOpError()
              << "flow target found a value without a definition";
+    if (reset && !isFlowValueOperation(op))
+      return op->emitOpError()
+             << "flow target requires a constant state initializer";
+    if (auto rule = dyn_cast<ac::RuleOp>(op))
+      return emitRuleOutput(rule, cast<OpResult>(result));
+    if (const FlowQueue *queue = queueOf(op))
+      return emitQueueOutput(*queue, cast<OpResult>(result));
     LogicalResult status = materialize(op);
     found = expressions_.find(result);
     if (found != expressions_.end())
@@ -139,23 +160,19 @@ public:
         feedback_ = true;
         return publish(instance);
       }
-      // A Rule has no results while it is being evaluated. The child whose
-      // inputs asked for them runs in the trailing pass instead.
+      // A child waiting on an active expression runs in the trailing pass.
       if (instanceStack_.empty())
         return op->emitOpError()
                << "flow target found a combinational value cycle";
       return defer(cast<ac::InstanceOp>(instanceStack_.back()));
     }
-    if (reset && !isFlowValueOperation(op))
-      return op->emitOpError()
-             << "flow target requires a constant state initializer";
     active_.insert(op);
+    llvm::scope_exit clear([&] { active_.erase(op); });
     LogicalResult result = isFlowValueOperation(op) ? emitValue(op)
                                                     : emitStructure(op);
     if (failed(result))
       // A deferred child is not done: the trailing pass runs it.
       return failure();
-    active_.erase(op);
     done_.insert(op);
     return result;
   }
@@ -182,40 +199,31 @@ private:
   }
 
   LogicalResult emitStructure(Operation *op) {
-    if (auto rule = dyn_cast<ac::RuleOp>(op))
-      return emitRule(rule);
     if (auto instance = dyn_cast<ac::InstanceOp>(op))
       return emitInstance(instance);
     return op->emitOpError()
            << "operation is not supported by the flow target";
   }
 
-  // A Rule is a pure region: its captures alias outer values and its results
-  // are the yielded expressions.
-  LogicalResult emitRule(ac::RuleOp rule) {
-    auto captures = rule.getCaptures();
-    auto arguments = rule.getBody().front().getArguments();
-    if (captures.size() != arguments.size())
-      return rule.emitOpError() << "Rule captures and arguments disagree";
-    for (auto [capture, argument] : llvm::zip(captures, arguments)) {
-      auto expression = value(capture);
-      if (failed(expression))
-        return failure();
-      expressions_[argument] = std::move(*expression);
+  // Rule outputs have separate SSA dependencies. In particular a FIFO pop
+  // can produce downstream credit while another result depends on that credit.
+  FailureOr<std::string> emitRuleOutput(ac::RuleOp rule, OpResult result) {
+    if (!activeRuleResults_.insert(result).second) {
+      if (instanceStack_.empty())
+        return rule.emitOpError() << "flow target found a combinational Rule cycle";
+      return defer(cast<ac::InstanceOp>(instanceStack_.back()));
     }
+    llvm::scope_exit clear([&] { activeRuleResults_.erase(result); });
     auto yield = dyn_cast_or_null<ac::YieldOp>(
         rule.getBody().front().getTerminator());
     if (!yield || yield.getValues().size() != rule.getResults().size())
       return rule.emitOpError() << "Rule body must yield its results";
-    for (auto [result, operand] :
-         llvm::zip(rule.getResults(), yield.getValues())) {
-      auto expression = value(operand);
-      auto type = context.type(result.getType(), rule);
-      if (failed(expression) || failed(type))
-        return failure();
-      define(result, *type, *expression);
-    }
-    return success();
+    auto expression = value(yield.getValues()[result.getResultNumber()]);
+    auto type = context.type(result.getType(), rule);
+    if (failed(expression) || failed(type))
+      return failure();
+    define(result, *type, *expression);
+    return expressions_.lookup(result);
   }
 
   const FlowChild *childOf(ac::InstanceOp instance) const {
@@ -248,7 +256,10 @@ private:
   LogicalResult defer(ac::InstanceOp instance) {
     feedback_ = true;
     active_.erase(instance.getOperation());
-    return publish(instance);
+    (void)publish(instance);
+    // The child's caller can now read its published outputs. The expression
+    // that triggered deferral still has no value until the child runs later.
+    return failure();
   }
 
   // A child reads its pins in Work(); its outputs are readable afterwards.
@@ -281,6 +292,67 @@ private:
     }
     out << "    " << child->member << "->Work();\n";
     return publish(instance);
+  }
+
+  const FlowQueue *queueOf(Operation *op) const {
+    for (const FlowQueue &queue : facts.queues)
+      if (queue.op == op)
+        return &queue;
+    return nullptr;
+  }
+
+  FailureOr<std::string> emitQueueOutput(const FlowQueue &queue,
+                                        OpResult result) {
+    // Valid, data and local capacity read committed state. Only the
+    // downstream-pop variant's ready has an SSA input dependency.
+    std::string access;
+    StringRef type = "pyc_bit";
+    switch (result.getResultNumber()) {
+    case 0:
+      if (queue.downstreamPop) {
+        if (!active_.insert(queue.op).second)
+          return queue.op->emitOpError()
+                 << "flow target found a combinational FIFO ready cycle";
+        llvm::scope_exit clear([&] { active_.erase(queue.op); });
+        auto ready = value(queue.op->getOperand(4));
+        if (failed(ready))
+          return failure();
+        access = ".ready(" + *ready + ")";
+        break;
+      }
+      access = ".local_capacity()";
+      break;
+    case 1:
+      access = ".valid()";
+      break;
+    case 2:
+      type = queue.payload;
+      access = ".data()";
+      break;
+    case 3:
+      access = ".local_capacity()";
+      break;
+    default:
+      return queue.op->emitOpError() << "flow target found an unknown FIFO output";
+    }
+    define(result, type, queue.member + access);
+    return expressions_.lookup(result);
+  }
+
+  LogicalResult prepareQueue(const FlowQueue &queue) {
+    // A flow Step already samples the declared clock. The other four
+    // operands describe this round's proposal.
+    llvm::SmallVector<std::string, 4> inputs;
+    for (Value input : queue.op->getOperands().drop_front()) {
+      auto expression = value(input);
+      if (failed(expression))
+        return failure();
+      inputs.push_back(std::move(*expression));
+    }
+    out << "    " << queue.member << ".prepare(";
+    llvm::interleaveComma(inputs, out);
+    out << ");\n";
+    return success();
   }
 
   // The same error expression as the hardware target: an active path
@@ -796,6 +868,7 @@ private:
   bool reset;
   bool feedback_ = false;
   llvm::DenseMap<mlir::Value, std::string> expressions_;
+  llvm::DenseSet<mlir::Value> activeRuleResults_;
   llvm::DenseSet<Operation *> done_, active_;
   // Children whose inputs are being evaluated, innermost last.
   llvm::SmallVector<Operation *> instanceStack_;
@@ -874,6 +947,8 @@ LogicalResult emitHardwareFlowDefinition(FlowEmitContext &context,
         << "_q = " << state.member << "_init;\n    else if ("
         << state.member << "_intent.toBool()) " << state.member
         << "_q = " << state.member << "_candidate;\n";
+  for (const FlowQueue &queue : facts.queues)
+    out << "    " << queue.member << ".commit();\n";
   for (const FlowChild &child : facts.children)
     out << "    " << child.member << "->Xfer();\n";
   out << "    pyc_commit_events();\n  }\n";
@@ -893,6 +968,8 @@ LogicalResult emitHardwareFlowDefinition(FlowEmitContext &context,
     body.flush();
     out << text;
   }
+  for (const FlowQueue &queue : facts.queues)
+    out << "    " << queue.member << ".reset();\n";
   for (const FlowChild &child : facts.children)
     out << "    " << child.member << "->Reset();\n";
   out << "  }\n";
@@ -900,6 +977,10 @@ LogicalResult emitHardwareFlowDefinition(FlowEmitContext &context,
   for (const FlowChild &child : facts.children)
     out << "  std::shared_ptr<" << child.type << "> " << child.member
         << ";\n";
+  for (const FlowQueue &queue : facts.queues)
+    out << "  pyc_flow_fifo<" << queue.payload << "> " << queue.member
+        << "{" << quoted(queue.name) << ", " << queue.depth << "U, "
+        << (queue.downstreamPop ? "true" : "false") << "};\n";
   for (const FlowState &state : facts.states)
     out << "  " << state.type << ' ' << state.member << "_q{}, "
         << state.member << "_candidate{}, " << state.member << "_init{};\n"

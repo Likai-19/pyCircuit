@@ -18,9 +18,9 @@ Donor [`LinxISA/GFSIM`](https://github.com/LinxISA/GFSIM) at commit
 `Build`/`Work`/`Xfer`/`Reset`/`ReportStat` lifecycle. The donor's kernel is
 ported unchanged as `gfsim::flow` in `include/gfsim/flow/` and `runtime/flow/`
 and ships in the Runtime CMake component as `pycircuit::pyc_flow_runtime`.
-The donor's `SimQueue` and `SimMemory` follow the donor's own contracts. They
-are not bound to pyCircuit Queue and Memory leaves, so those leaves are
-rejected here rather than simulated with different semantics.
+Flow models use the donor's `SimQueue` to hold committed tokens of admitted
+pyCircuit FIFOs. The generated adapter preserves pyCircuit's ready and commit
+contracts.
 
 ## Command surface
 
@@ -69,7 +69,8 @@ Inputs and outputs are public members; the clock input is dropped.
 | `gfir.state` | Committed Q, candidate and initializer members, an intent bit and a reset bit. |
 | `ac.rule` | Inlined into `Work()` where its results are first needed. |
 | `gfir.state.update` | Stages the candidate and intent. |
-| `ac.instance` | A child built by `Build()`; its pins are written, then its `Work()` runs. |
+| Ordinary `ac.instance` | A child built by `Build()`. Flow assigns the inputs before calling its `Work()`. |
+| Latency-one FIFO `ac.instance` | A `SimQueue` owned by the enclosing generated module, with a staged push/pop. |
 | `ac.expect` | Evaluated in `Work()`. |
 | `ac.observe` | Staged in `Work()`, published by `Xfer()`. |
 | `ac.yield` | Output members. |
@@ -88,6 +89,19 @@ Such a module evaluates in rounds, one more than it has children. Each round
 starts clean; the last round is what `Xfer()` commits.
 
 Host reset gives every state its initializer.
+
+### FIFO timing
+
+Flow admits verified `fifo_local` and `fifo_downstream_pop` instances on the
+owner's clock domain with latency 1 and depth 1–512. Work reads the old head and
+capacity. A full downstream-pop FIFO can accept a replacement when its old head
+will pop in the same cycle. A full local-occupancy FIFO accepts a new token after
+capacity is available in committed state.
+
+Work stages transfers without mutating the queue. After a successful whole-step
+check, Xfer handles reset or applies the pop and push, then advances the queue
+once. The new token is available to the next Work. Empty reads yield the
+packed-zero carrier. See the [FIFO contract](../../reference/spec-queues.md).
 
 ## Values and operations
 
@@ -127,7 +141,8 @@ first failing check within a module. `error` carries `code`, `message`,
 
 Emission diagnoses these on the anchor and publishes nothing:
 
-- Any instance of a primitive, Queue, Memory or Table leaf, or an extern.
+- Primitive instances other than the admitted latency-one FIFOs, Memory or
+  Table leaves, and externs.
 - Recursive instantiation; definitions with parameters or type arguments.
 - Explicit System samples; more than one clock domain per module, or a state
   whose clock is not the module clock.
@@ -145,9 +160,9 @@ requiring a final idle carrier still fail at link to an anchor.
 
 ## Not provided
 
-Queue, Memory and Table leaves, extern implementations and `ac.report`
-remain separate work. The
-shared example verifier does not compare flow with the other backends, and the
+Memory and Table leaves, extern implementations and `ac.report`
+remain separate work. The shared example verifier does not compare flow with
+the other backends, and the
 SDK capability catalog does not list this target.
 
 ## Verification
@@ -156,4 +171,5 @@ SDK capability catalog does not list this target.
 with the hardware C++ target per cycle on `struct_transform` and
 `sibling_aliases`, checks that an injected design error and simultaneous
 check failures produce the hardware target's report, and checks that a runtime
-divisor is rejected before publication.
+divisor is rejected before publication. The Queue Rule Pipeline runs on flow
+against the expected per-cycle packet and committed-state sequence.

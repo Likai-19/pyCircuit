@@ -57,7 +57,7 @@ Runtime package. Generated files remain outside the authored source tree.
 `--target flow` stops at the routed anchor and emits a two-state, cycle-level
 C++ model instead of refining to final hardware. One step is one clock cycle,
 there are no sampling epochs, and only the observations of a committed cycle
-are published. It rejects Queue, Memory and Table leaves; see the
+are published. Flow supports latency-one FIFOs. See the
 [flow runtime contract](../rfcs/contracts/high-level-flow-runtime.md).
 
 ## Execution and failure

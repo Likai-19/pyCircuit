@@ -190,6 +190,56 @@ def test_flow_settles_a_method_call_that_reads_and_updates_one_callee(
             assert hardware_batches[epoch] == batch, (cycle, epoch)
 
 
+def test_flow_queue_pipeline_preserves_backpressure_and_commit(tmp_path: Path):
+    flow, records = _run(
+        "flow", ROOT / "examples/queue_rule_pipeline", tmp_path / "flow", 12
+    )
+    assert flow.returncode == 0, flow.stdout + flow.stderr
+    result = records[-1]
+    assert result["kind"] == "result"
+    assert result["status"] == "TERMINATED"
+    assert result["epoch_time"] == "12"
+    assert result["error"] is None
+
+    def logged(event):
+        return [
+            (
+                int(row["evaluation_epoch"]),
+                tuple(int(value["value"]) for value in row["values"]),
+            )
+            for row in records
+            if row["kind"] == "log" and row["spec"]["event"] == event
+        ]
+
+    assert logged("queue received") == [
+        (6, (6, 0, 12)),
+        (7, (7, 1, 25)),
+        (8, (8, 2, 39)),
+        (9, (9, 3, 54)),
+    ]
+    # sent, received, total, transferred at the start of each cycle.
+    committed = [
+        (0, 0, 0, 0),
+        (1, 0, 0, 0),
+        (2, 0, 12, 1),
+        (2, 0, 12, 1),
+        (2, 0, 12, 1),
+        (2, 0, 12, 1),
+        (2, 0, 12, 1),
+        (3, 1, 25, 2),
+        (4, 2, 39, 3),
+        (4, 3, 54, 4),
+        (4, 4, 54, 4),
+        (4, 4, 54, 4),
+    ]
+    assert logged("queue committed") == [
+        (cycle, (cycle, *state)) for cycle, state in enumerate(committed)
+    ]
+    assert logged("queue progress") == [
+        (cycle, (state[-1],)) for cycle, state in enumerate(committed)
+    ]
+
+
 def test_flow_rejects_a_runtime_divisor_before_publication(tmp_path: Path):
     source = tmp_path / "divider"
     source.mkdir()

@@ -22,8 +22,8 @@ run before any state commit, and observations publish only after success.
 
 `--target flow` is a third engine for the same System. It executes the routed
 anchor as a two-state, cycle-level C++ model with one step per clock cycle, so
-it logs `0, 1, 2, 3, 4` and terminates at cycle 5. It has no sampling epochs and
-no X/Z values, and it rejects Queue, Memory and Table leaves; see the
+it logs `0, 1, 2, 3, 4` and terminates at cycle 5. The cycle-level model uses
+two-state values and supports latency-one FIFOs. See the
 [flow runtime contract](../rfcs/contracts/high-level-flow-runtime.md).
 
 ## Inspect the generated closure

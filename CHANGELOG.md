@@ -14,7 +14,7 @@ published through the repository's release workflow.
   `LinxISA/GFSIM` at `b9c2ec27` and ships as `pycircuit::pyc_flow_runtime` in
   the Runtime component and the wheel. Source checks, log observations and the
   failure report follow the hardware C++ target: flow cycle k holds the
-  observations of hardware epochs 2k-1 and 2k. Queue, Memory and Table leaves,
+  observations of hardware epochs 2k-1 and 2k. Memory and Table leaves,
   externs and explicit System samples are rejected before
   publication. See `docs/rfcs/contracts/high-level-flow-runtime.md`.
 - Support pure `ac.table.map` regions in flow. Fixed-point Module roots can
@@ -22,6 +22,8 @@ published through the repository's release workflow.
   RV32I Core example.
 - In flow, feed single-use scalar broadcasts directly to Table maps and
   compare committed state directly in the fixed-point memory bridge.
+- Run latency-one pyCircuit FIFOs through GFSIM SimQueue in flow, with
+  ready-policy and whole-step commit semantics.
 - Add `tests/system/test_flow_target.py` to the nightly API list. It compares
   the flow target with the hardware C++ target per cycle.
 

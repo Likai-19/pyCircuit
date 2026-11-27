@@ -24,6 +24,7 @@ namespace {
 constexpr llvm::StringLiteral flowSupport = R"pyc(#pragma once
 #include <gfsim/bits.h>
 #include <gfsim/flow/SimModule.h>
+#include <gfsim/flow/SimQueue.h>
 #include <gfsim/flow/SimSystem.h>
 #include <array>
 #include <cstddef>
@@ -71,6 +72,68 @@ gfsim::Bits<W> pyc_bits_wide(std::uint64_t high, std::uint64_t low) {
 
 inline pyc_bit pyc_bool(bool value) { return pyc_bit{value ? 1u : 0u}; }
 inline pyc_bit pyc_or(pyc_bit a, pyc_bit b) { return a | b; }
+
+// One verified pyCircuit FIFO. Work reads the committed SimQueue and stages
+// a transfer. The owning module commits only after the whole-step checks.
+template <class T> class pyc_flow_fifo {
+public:
+  pyc_flow_fifo(std::string name, std::uint32_t depth, bool downstreamPop)
+      : queue_(std::move(name)), downstreamPop_(downstreamPop) {
+    queue_.InitMaxSize(depth);
+    queue_.Setlatency(1);
+  }
+
+  pyc_bit local_capacity() const { return pyc_bool(!queue_.Full()); }
+  pyc_bit valid() const { return pyc_bool(!queue_.Empty()); }
+  const T &data() const {
+    static const T empty{};
+    return queue_.Empty() ? empty : queue_.Peek();
+  }
+  pyc_bit ready(pyc_bit outReady) const {
+    return pyc_bool(!queue_.Full() ||
+                    (downstreamPop_ && !queue_.Empty() && outReady.toBool()));
+  }
+
+  void prepare(pyc_bit reset, pyc_bit inValid, const T &data, pyc_bit outReady) {
+    reset_ = reset.toBool();
+    pop_ = !reset_ && !queue_.Empty() && outReady.toBool();
+    if (!reset_ && inValid.toBool() && ready(outReady).toBool()) {
+      if (push_)
+        *push_ = data;
+      else
+        push_ = std::make_shared<T>(data);
+    } else {
+      push_.reset();
+    }
+  }
+
+  void commit() {
+    if (reset_) {
+      reset();
+      return;
+    }
+    // A full downstream-credit FIFO can replace its head at this edge.
+    if (pop_)
+      queue_.Pop();
+    if (push_)
+      queue_.Write(std::move(push_));
+    queue_.Work();
+    pop_ = false;
+  }
+
+  void reset() {
+    queue_.Reset();
+    push_.reset();
+    pop_ = reset_ = false;
+  }
+
+private:
+  gfsim::flow::SimQueue<T> queue_;
+  bool downstreamPop_;
+  std::shared_ptr<T> push_;
+  bool pop_ = false;
+  bool reset_ = false;
+};
 
 // select: the first value when the condition is true.
 template <class T> T pyc_choose(pyc_bit condition, T whenTrue, T whenFalse) {
@@ -652,13 +715,9 @@ emitFlowSourceParts(ModuleOp routed, ac::HardwareAnalysis &analysis) {
     for (ac::ModuleOp definition : context.closure()) {
       if (definition.getSourceOwner() != unit.owner)
         continue;
-      for (Operation &op : definition.getBody().front()) {
-        auto instance = dyn_cast<ac::InstanceOp>(op);
-        auto *callee =
-            instance ? analysis.resolveCallee(instance) : nullptr;
-        if (!callee)
-          continue;
-        auto childHeader = context.names(cast<ac::ModuleOp>(callee)).header;
+      for (const FlowChild &child : context.definition(definition).children) {
+        auto childHeader =
+            context.names(cast<ac::ModuleOp>(child.callee)).header;
         if (childHeader != group.headerPath)
           includes.insert(childHeader);
       }

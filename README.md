@@ -88,7 +88,7 @@ Use `--toolchain /absolute/path/to/install` when selecting an external toolchain
 
 `--target flow` runs the same System as a two-state, cycle-level C++ model: one
 step per clock cycle and no sampling epochs, so it logs `0, 1, 2, 3, 4`. It
-executes the routed anchor and rejects Queue, Memory and Table leaves; see the
+executes the routed anchor and supports latency-one FIFOs. See the
 [flow runtime contract](docs/rfcs/contracts/high-level-flow-runtime.md).
 
 See the [quickstart](docs/getting-started/quickstart.md) for explicit compile/link/

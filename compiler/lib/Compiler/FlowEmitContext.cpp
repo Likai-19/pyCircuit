@@ -231,10 +231,12 @@ LogicalResult FlowEmitContext::collect(ac::ModuleOp definition,
       auto *callee = analysis.resolveCallee(instance);
       if (!callee)
         return instance.emitOpError() << "unresolved instance callee";
-      if (isa<ac::ModuleImportOp>(callee))
+      if (isa<ac::ModuleImportOp>(callee)) {
+        if (ac::isQueueInstance(instance))
+          continue;
         return instance.emitOpError()
-               << "flow target supports ordinary module instances only; "
-                  "primitive, queue and memory leaves are not supported";
+               << "flow target supports ordinary module and FIFO instances only";
+      }
       if (failed(collect(cast<ac::ModuleOp>(callee), visited, active)))
         return failure();
     }
@@ -320,6 +322,11 @@ LogicalResult FlowEmitContext::admit(ac::ModuleOp definition) {
       facts->states.push_back(
           {state, "pyc_state_" + *name, std::move(*payload)});
     } else if (auto instance = dyn_cast<ac::InstanceOp>(op)) {
+      if (ac::isQueueInstance(instance)) {
+        if (failed(admitQueue(instance, *facts, block)))
+          return failure();
+        continue;
+      }
       auto callee = cast<ac::ModuleOp>(analysis.resolveCallee(instance));
       FlowChild child{instance, callee, {},
                       names(cast<ac::ModuleOp>(callee)).cppQualified};
@@ -340,6 +347,36 @@ LogicalResult FlowEmitContext::admit(ac::ModuleOp definition) {
   }
   names_[definition] = std::move(*computed);
   definitions_[definition] = std::move(facts);
+  return success();
+}
+
+LogicalResult FlowEmitContext::admitQueue(ac::InstanceOp queue,
+                                          FlowDefinition &facts,
+                                          Block &block) {
+  auto clock = dyn_cast<BlockArgument>(queue.getInputs()[0]);
+  if (!clock || clock.getOwner() != &block ||
+      static_cast<int64_t>(clock.getArgNumber()) != facts.clockInput)
+    return queue.emitOpError()
+           << "flow target supports one clock domain per module";
+  auto config = ac::getQueueConfiguration(queue);
+  if (failed(config))
+    return failure();
+  auto depth = unsignedInteger(config->getAs<ac::StaticExprAttr>("depth"), queue);
+  auto latency = unsignedInteger(
+      config->getAs<ac::StaticExprAttr>("availability_latency"), queue);
+  auto payload = type(queue.getInputs()[3].getType(), queue);
+  StringRef original = queue.getInstanceName();
+  auto name = legal(original, queue);
+  if (failed(depth) || failed(latency) || failed(payload) || failed(name))
+    return failure();
+  if (*depth == 0 || *depth > 512)
+    return queue.emitOpError() << "flow FIFO depth must be in [1, 512]";
+  if (*latency != 1)
+    return queue.emitOpError() << "flow requires one-cycle FIFO latency";
+  bool downstream =
+      config->getAs<StringAttr>("ready_policy").getValue() == "downstream_pop";
+  facts.queues.push_back({queue, original.str(), "pyc_queue_" + *name,
+                          std::move(*payload), *depth, downstream});
   return success();
 }
 
