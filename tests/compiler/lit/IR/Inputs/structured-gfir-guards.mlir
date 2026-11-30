@@ -7,7 +7,7 @@
 #advance_span = {path = "guard.py", line = 12 : i64, column = 5 : i64, end_line = 12 : i64, end_column = 22 : i64}
 #advance_check_id = {registration = #advance_registration, check = #advance_check, obligation = 0 : i64}
 #increment_registration = {site = {definition = @increment, ast_path = [{kind = "index", value = 5 : i64}]}, expansion = []}
-#increment_site = {site = {definition = @increment, ast_path = [{kind = "index", value = 6 : i64}]}, invocation = [], ordinal = 0 : i64}
+#increment_site = {site = {definition = @increment, ast_path = [{kind = "index", value = 6 : i64}]}, expansion = []}
 #increment_observation = {invocation = [], ordinal = 0 : i64, owner = "root/child", registration = #increment_registration, site = #increment_site}
 #increment_span = {path = "guard.py", line = 15 : i64, column = 5 : i64, end_line = 15 : i64, end_column = 26 : i64}
 #increment_spec = {event = "value", items = [{kind = "value", ordinal = 0 : i64}], level = "info"}

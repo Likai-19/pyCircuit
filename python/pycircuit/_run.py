@@ -47,6 +47,7 @@ def run_command(
     *,
     source: str,
     target: str,
+    ir: str = "acir",
     build_dir: str | None,
     toolchain: str | None,
     cycles: int | None,
@@ -60,6 +61,19 @@ def run_command(
 ) -> None:
     if execution not in (None, "functional", "timing"):
         raise _DriverError("execution must be functional or timing")
+    if ir not in ("acir", "structured"):
+        raise _DriverError("IR must be acir or structured")
+    if ir == "structured" and target != "flow":
+        raise _DriverError("structured IR currently requires --target flow")
+    if ir == "structured" and (
+        execution is not None
+        or model is not None
+        or inputs is not None
+        or memory is not None
+    ):
+        raise _DriverError(
+            "structured flow currently supports closed System cycle simulation only"
+        )
     if target == "flow" and (execution == "functional" or inputs is not None):
         raise _DriverError("flow supports cycle-level timing and clocked memory inputs")
     if memory is not None and (
@@ -120,6 +134,8 @@ def run_command(
     if not (package / "pycircuitConfig.cmake").is_file():
         raise _DriverError(f"toolchain has no Runtime CMake package: {package}")
     default_run = Path.cwd() / ".pycircuit_out/run" / directory.name
+    if ir == "structured":
+        default_run = default_run / "structured"
     if execution:
         default_run = default_run / execution / (model or "system")
     build = Path(build_dir).resolve() if build_dir else (default_run / target).resolve()
@@ -145,6 +161,7 @@ def run_command(
                 "choose a separate build directory"
             )
         for key, selected in (
+            ("PYC_EXAMPLE_IR", ir),
             ("PYC_EXAMPLE_EXECUTION", execution),
             ("PYC_EXAMPLE_MODEL_TOP", model),
         ):
@@ -198,6 +215,7 @@ def run_command(
         f"-Dpycircuit_DIR={package}",
         "-DPYC_EXAMPLE_VERIFY=OFF",
         f"-DPYC_EXAMPLE_RUN_TARGET={target}",
+        f"-DPYC_EXAMPLE_IR={ir}",
     ]
     if execution is not None:
         configure.append(f"-DPYC_EXAMPLE_EXECUTION:STRING={execution}")

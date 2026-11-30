@@ -261,7 +261,8 @@ def SAC_OrdinalOp : SAC_Op<"ordinal", [MemoryEffects<[]>]> {
   let hasVerifier = 1;
 }
 
-def SAC_GuardOp : SAC_Op<"guard", [MemoryEffects<[]>]> {
+def SAC_GuardOp : SAC_Op<"guard", [
+    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Stop the enclosing rule here when the predicate is false";
   let description = [{
     A guard is a statement: when the predicate is false the enclosing rule

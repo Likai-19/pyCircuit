@@ -659,6 +659,9 @@ LogicalResult emitDut(FlowEmitContext &context, llvm::raw_ostream &out) {
 }
 } // namespace
 
+llvm::StringRef flowSupportText() { return flowSupport; }
+llvm::StringRef flowSimulationMainText() { return flowSimulationMain; }
+
 FailureOr<FinalCppSourceParts>
 emitFlowSourceParts(ModuleOp routed, ac::HardwareAnalysis &analysis) {
   FlowEmitContext context(routed, analysis);

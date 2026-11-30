@@ -8,6 +8,7 @@
 #include "Compiler/FinalEmitFlow.h"
 #include "Compiler/FinalSourceMap.h"
 #include "Compiler/FinalVerilogSourceParts.h"
+#include "Compiler/StructuredFlowEmit.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Verifier.h"
@@ -18,10 +19,14 @@
 #include "pycircuit/Dialect/ACIR/SourceUnitValidation.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 
 using namespace mlir;
@@ -37,6 +42,132 @@ std::string attributeText(Attribute attr) {
   llvm::raw_string_ostream stream(text);
   attr.print(stream);
   return text;
+}
+
+LogicalResult writeStructuredOutput(ModuleOp package, StringRef outputPath,
+                                    StringRef text) {
+  if (outputPath.empty()) {
+    llvm::outs() << text;
+    return success();
+  }
+  std::error_code error;
+  llvm::raw_fd_ostream out(outputPath, error, llvm::sys::fs::OF_None);
+  if (error)
+    return package.emitOpError()
+           << "cannot open output '" << outputPath << "': " << error.message();
+  out << text;
+  out.flush();
+  if (out.has_error()) {
+    out.clear_error();
+    return package.emitOpError() << "cannot write output '" << outputPath << "'";
+  }
+  return success();
+}
+
+LogicalResult emitStructured(ModuleOp package, StringRef format,
+                             StringRef outputPath) {
+  auto program = acir::compiler::analyzeStructuredProgram(package);
+  if (failed(program))
+    return failure();
+  auto parts = acir::compiler::emitStructuredFlow(package, *program);
+  if (failed(parts))
+    return failure();
+  if (format == "source") {
+    std::string text;
+    llvm::raw_string_ostream out(text);
+    auto append = [&](StringRef source) {
+      SmallVector<StringRef> lines;
+      source.split(lines, '\n', -1, false);
+      for (StringRef line : lines)
+        if (!line.starts_with("#include \"") && line != "#pragma once")
+          out << line << '\n';
+    };
+    append(parts->supportHeader);
+    for (const auto &group : parts->sourceGroups)
+      append(group.header);
+    append(parts->systemHeader);
+    for (const auto &group : parts->sourceGroups)
+      append(group.source);
+    append(parts->simulationMain);
+    out.flush();
+    return writeStructuredOutput(package, outputPath, text);
+  }
+
+  llvm::json::Array maps;
+  for (const auto &group : parts->sourceGroups) {
+    auto components = acir::compiler::sourceOwnerComponents(
+        group.sourceOwner, [&] { return package.emitOpError(); });
+    if (failed(components))
+      return failure();
+    auto path = acir::compiler::sourcePathName(
+        components->filePath, ".source-map.json",
+        [&] { return package.emitOpError(); });
+    if (failed(path))
+      return failure();
+    llvm::SmallVector<std::string> files{group.headerPath, group.sourcePath};
+    llvm::sort(files);
+    llvm::json::Array fileRows;
+    for (const auto &file : files)
+      fileRows.emplace_back(file);
+    // File membership is authoritative here. Per-operation origin rows are a
+    // separate structured-source-map feature and are intentionally empty.
+    llvm::json::Object map{
+        {"kind", "pycircuit-source-map"},
+        {"source", sourceOwner(group.sourceOwner)},
+        {"generated_files", std::move(fileRows)},
+        {"origins", llvm::json::Array{}}};
+    std::string text;
+    llvm::raw_string_ostream stream(text);
+    stream << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(map)));
+    stream.flush();
+    if (failed(acir::compiler::validateFinalSourceMapText(
+            text, *package.getContext(), [&] { return package.emitOpError(); })))
+      return failure();
+    maps.emplace_back(llvm::json::Object{
+        {"source", sourceOwner(group.sourceOwner)},
+        {"path", *path},
+        {"text", text}});
+  }
+  auto root = program->definitions[program->rootIndex];
+  auto policy = program->root.getExecutionPolicyAttr();
+  StringRef reset = "strict";
+  if (policy)
+    if (auto value = policy.getAs<StringAttr>("reset"))
+      reset = value.getValue();
+  llvm::json::Array groups;
+  for (const auto &group : parts->sourceGroups)
+    groups.emplace_back(llvm::json::Object{
+        {"source", sourceOwner(group.sourceOwner)},
+        {"header_path", group.headerPath},
+        {"source_path", group.sourcePath},
+        {"header", group.header},
+        {"implementation", group.source}});
+  llvm::json::Object result{
+      {"entry", llvm::json::Object{
+                    {"definition", "@\"" +
+                                       program->root.getCalleeAttr().getValue().str() +
+                                       "\""},
+                    {"arguments", llvm::json::Array{}}}},
+      {"entry_source", sourceOwner(root.getSourceOwner())},
+      {"reset_semantics", reset},
+      {"needs_four_state", false},
+      {"system_samples", llvm::json::Array{}},
+      {"support_header", parts->supportHeader},
+      {"system_header", parts->systemHeader},
+      {"source_groups", std::move(groups)},
+      {"root_cpp_name", parts->rootCppName},
+      {"source_check_count", parts->sourceCheckCount},
+      {"simulation_config", parts->simulationConfig},
+      {"port_availability",
+       llvm::json::Object{{"target", "flow"}}},
+      {"source_maps", std::move(maps)}};
+  if (!parts->simulationMain.empty())
+    result["simulation_main"] = parts->simulationMain;
+  std::string text;
+  llvm::raw_string_ostream out(text);
+  out << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(result)));
+  out.flush();
+  return writeStructuredOutput(package, outputPath, text);
 }
 } // namespace
 
@@ -62,7 +193,8 @@ int main(int argc, char **argv) {
         "{0}\n", llvm::json::Value(llvm::json::Object{{"path", path}}));
     return 0;
   }
-  StringRef target, format = "json", rtlMode = "managed";
+  StringRef target, format = "json", rtlMode = "managed", inputStage,
+            outputPath;
   bool optionsValid = argc >= 4 && (argc % 2 == 0);
   for (int i = 2; optionsValid && i + 1 < argc; i += 2) {
     StringRef option(argv[i]);
@@ -72,36 +204,50 @@ int main(int argc, char **argv) {
       format = argv[i + 1];
     else if (option == "--rtl-mode")
       rtlMode = argv[i + 1];
+    else if (option == "--input-stage" && inputStage.empty())
+      inputStage = argv[i + 1];
+    else if (option == "-o" && outputPath.empty())
+      outputPath = argv[i + 1];
     else
       optionsValid = false;
   }
+  const bool structured = inputStage == "gfir";
   if (!optionsValid ||
       (target != "cpp" && target != "verilog" && target != "flow") ||
       (format != "json" && format != "source") ||
       (rtlMode != "managed" && rtlMode != "physical") ||
       (target != "verilog" && rtlMode != "managed") ||
-      (target == "flow" && format != "json")) {
+      (!inputStage.empty() && !structured) ||
+      (structured && target != "flow") ||
+      (!structured && target == "flow" && format != "json") ||
+      (!structured && !outputPath.empty())) {
     llvm::errs() << "usage: pycircuit-emit FINAL.ac --target cpp|verilog "
                     "[--format json|source] [--rtl-mode managed|physical]\n"
-                    "       pycircuit-emit ANCHOR_DIR --target flow\n";
+                    "       pycircuit-emit ANCHOR_DIR --target flow\n"
+                    "       pycircuit-emit GFIR.mlir --input-stage gfir "
+                    "--target flow [--format json|source] [-o PATH]\n";
     return 2;
   }
   bool physical = rtlMode == "physical";
-  // The flow target consumes a saved routed anchor: the anchor loader
-  // assembles and verifies it. Both hardware targets consume one verified
-  // final design.
+  // Routed flow consumes a saved anchor; structured flow consumes one closed
+  // MLIR package directly and bypasses all routed-system metadata below.
   const bool flow = target == "flow";
   mlir::FailureOr<acir::compiler::LoadedAnchor> anchor;
   mlir::OwningOpRef<mlir::ModuleOp> parsed;
-  if (flow) {
+  if (flow && !structured) {
     anchor = acir::compiler::loadVerifiedAnchor(argv[1], context, emitError);
     if (failed(anchor))
       return 1;
   } else {
-    parsed = mlir::parseSourceFile<mlir::ModuleOp>(argv[1], &context);
+    llvm::SmallString<256> inputPath(argv[1]);
+    if (structured && llvm::sys::fs::is_directory(inputPath))
+      llvm::sys::path::append(inputPath, "design.gfir.mlir");
+    parsed = mlir::parseSourceFile<mlir::ModuleOp>(inputPath, &context);
     if (!parsed || failed(mlir::verify(*parsed)))
       return 1;
   }
+  if (structured)
+    return failed(emitStructured(*parsed, format, outputPath)) ? 1 : 0;
   mlir::OwningOpRef<mlir::ModuleOp> &package = flow ? anchor->package : parsed;
   acir::ac::HardwareAnalysis analysis(*package);
   if (!flow && failed(analysis.verify()))

@@ -38,6 +38,23 @@ endfunction()
 function(pycircuit_add_example name)
   cmake_language(DEFER CALL pycircuit_label_example_tests)
   cmake_parse_arguments(EX "" "TOP;PACKAGE;ENTRY_SOURCE;DRIVER;RUNNER;TIMEOUT_SECONDS;CYCLES;SYSTEM_TOP;SYSTEM_ENTRY_SOURCE;SYSTEM_CYCLES;SYSTEM_TIMEOUT_SECONDS" "SOURCES;MODEL_SOURCES;SYSTEM_SOURCES;PROVIDER_UNITS" ${ARGN})
+  if(NOT PYC_EXAMPLE_IR)
+    set(PYC_EXAMPLE_IR acir)
+  endif()
+  if(NOT PYC_EXAMPLE_IR MATCHES "^(acir|structured)$")
+    message(FATAL_ERROR "PYC_EXAMPLE_IR must be acir or structured")
+  endif()
+  if(PYC_EXAMPLE_IR STREQUAL "structured" AND NOT PYC_EXAMPLE_RUN_TARGET STREQUAL "flow")
+    message(FATAL_ERROR "Structured IR currently requires the flow run target")
+  endif()
+  set(_source_ir_args)
+  set(_body_extension ac)
+  set(_interface_extension interface.ac)
+  if(PYC_EXAMPLE_IR STREQUAL "structured")
+    set(_source_ir_args --ir sac)
+    set(_body_extension sac)
+    set(_interface_extension interface.sac)
+  endif()
   foreach(_required TOP PACKAGE ENTRY_SOURCE SOURCES)
     if(NOT EX_${_required})
       message(FATAL_ERROR "pycircuit_add_example requires ${_required}")
@@ -168,22 +185,22 @@ function(pycircuit_add_example name)
       list(APPEND _provider_imports -I "${_prior}")
     endforeach()
     add_custom_command(
-      OUTPUT "${_provider_unit}/${_provider_stem}.ac"
-        "${_provider_unit}/${_provider_stem}.interface.ac"
+      OUTPUT "${_provider_unit}/${_provider_stem}.${_body_extension}"
+        "${_provider_unit}/${_provider_stem}.${_interface_extension}"
         "${_provider_unit}/unit.json"
       BYPRODUCTS "${_provider_unit}/${_provider_stem}.d"
       COMMAND "${CMAKE_COMMAND}" -E make_directory "${_units}"
       COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_provider_unit}"
       COMMAND "${PYC_DRIVER}" compile -c "${_provider_root}/${_provider_file}"
         --source-root "${_provider_root}" --package-prefix "${_provider_package}"
-        ${_provider_imports} -o "${_provider_unit}" --replace
+        ${_provider_imports} ${_source_ir_args} -o "${_provider_unit}" --replace
       DEPFILE "${_provider_unit}/${_provider_stem}.d"
       DEPENDS ${_provider_depends} VERBATIM)
     list(APPEND _unit_dirs "${_provider_unit}")
-    list(APPEND _interfaces "${_provider_unit}/${_provider_stem}.interface.ac"
+    list(APPEND _interfaces "${_provider_unit}/${_provider_stem}.${_interface_extension}"
       "${_provider_unit}/unit.json")
-    list(APPEND _link_inputs "${_provider_unit}/${_provider_stem}.ac"
-      "${_provider_unit}/${_provider_stem}.interface.ac"
+    list(APPEND _link_inputs "${_provider_unit}/${_provider_stem}.${_body_extension}"
+      "${_provider_unit}/${_provider_stem}.${_interface_extension}"
       "${_provider_unit}/unit.json")
     list(APPEND _provider_source_records
       "${_provider_package}|${_provider_stem}")
@@ -205,15 +222,15 @@ function(pycircuit_add_example name)
       list(APPEND _imports -I "${_prior}")
     endforeach()
     list(APPEND _dependencies ${_interfaces})
-    add_custom_command(OUTPUT "${_units}/${_stem}/${_source}.ac" "${_units}/${_stem}/${_source}.interface.ac" "${_units}/${_stem}/unit.json"
+    add_custom_command(OUTPUT "${_units}/${_stem}/${_source}.${_body_extension}" "${_units}/${_stem}/${_source}.${_interface_extension}" "${_units}/${_stem}/unit.json"
       BYPRODUCTS "${_units}/${_stem}/${_source}.d"
       COMMAND "${CMAKE_COMMAND}" -E make_directory "${_units}"
       COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_units}/${_stem}"
-      COMMAND "${PYC_DRIVER}" compile -c "${CMAKE_CURRENT_SOURCE_DIR}/${_file}" --source-root "${CMAKE_CURRENT_SOURCE_DIR}" --package-prefix "${EX_PACKAGE}" ${_imports} -o "${_units}/${_stem}" --replace
+      COMMAND "${PYC_DRIVER}" compile -c "${CMAKE_CURRENT_SOURCE_DIR}/${_file}" --source-root "${CMAKE_CURRENT_SOURCE_DIR}" --package-prefix "${EX_PACKAGE}" ${_imports} ${_source_ir_args} -o "${_units}/${_stem}" --replace
       DEPFILE "${_units}/${_stem}/${_source}.d" DEPENDS ${_dependencies} VERBATIM)
     list(APPEND _unit_dirs "${_units}/${_stem}")
-    list(APPEND _interfaces "${_units}/${_stem}/${_source}.interface.ac" "${_units}/${_stem}/unit.json")
-    list(APPEND _link_inputs "${_units}/${_stem}/${_source}.ac" "${_units}/${_stem}/${_source}.interface.ac" "${_units}/${_stem}/unit.json")
+    list(APPEND _interfaces "${_units}/${_stem}/${_source}.${_interface_extension}" "${_units}/${_stem}/unit.json")
+    list(APPEND _link_inputs "${_units}/${_stem}/${_source}.${_body_extension}" "${_units}/${_stem}/${_source}.${_interface_extension}" "${_units}/${_stem}/unit.json")
   endforeach()
   set(_final "${CMAKE_CURRENT_BINARY_DIR}/${EX_ENTRY_SOURCE}.ac")
   set(_execution_args)
@@ -291,20 +308,38 @@ function(pycircuit_add_example name)
       COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${CMAKE_CURRENT_BINARY_DIR}/${_target}"
       COMMAND "${PYC_DRIVER}" emit "${_final}" --target ${_target} ${_rtl_mode_args} -o "${CMAKE_CURRENT_BINARY_DIR}/${_target}" --replace
       DEPENDS "${_final}" ${_helpers} VERBATIM)
-    add_custom_target(${name}_${_target}_artifacts ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/${_target}/generated.json")
+    if(PYC_EXAMPLE_IR STREQUAL "structured")
+      add_custom_target(${name}_${_target}_artifacts DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/${_target}/generated.json")
+    else()
+      add_custom_target(${name}_${_target}_artifacts ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/${_target}/generated.json")
+    endif()
   endforeach()
   if(PYC_EXAMPLE_RUN_TARGET STREQUAL "flow")
-    # The high-level target consumes the routed anchor of the same unit set.
-    set(_anchor "${CMAKE_CURRENT_BINARY_DIR}/anchor")
-    add_custom_command(OUTPUT "${_anchor}/anchor.json"
-      COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}"
-      COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_anchor}"
-      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" --target anchor -o "${_anchor}" --replace
-      DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
-    add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/flow/generated.json"
-      COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${CMAKE_CURRENT_BINARY_DIR}/flow"
-      COMMAND "${PYC_DRIVER}" emit "${_anchor}" --target flow -o "${CMAKE_CURRENT_BINARY_DIR}/flow" --replace
-      DEPENDS "${_anchor}/anchor.json" ${_helpers} VERBATIM)
+    if(PYC_EXAMPLE_IR STREQUAL "structured")
+      # Structured flow consumes the closed SGFIR package directly.
+      set(_structured "${CMAKE_CURRENT_BINARY_DIR}/structured")
+      add_custom_command(OUTPUT "${_structured}/gfir.json"
+        BYPRODUCTS "${_structured}/design.gfir.mlir"
+        COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_structured}"
+        COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" --ir structured -o "${_structured}" --replace
+        DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
+      add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/flow/generated.json"
+        COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${CMAKE_CURRENT_BINARY_DIR}/flow"
+        COMMAND "${PYC_DRIVER}" emit "${_structured}" --input-stage gfir --target flow -o "${CMAKE_CURRENT_BINARY_DIR}/flow" --replace
+        DEPENDS "${_structured}/gfir.json" "${_structured}/design.gfir.mlir" ${_helpers} VERBATIM)
+    else()
+      # The legacy high-level target consumes the routed anchor of the same unit set.
+      set(_anchor "${CMAKE_CURRENT_BINARY_DIR}/anchor")
+      add_custom_command(OUTPUT "${_anchor}/anchor.json"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}"
+        COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_anchor}"
+        COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" --target anchor -o "${_anchor}" --replace
+        DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
+      add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/flow/generated.json"
+        COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${CMAKE_CURRENT_BINARY_DIR}/flow"
+        COMMAND "${PYC_DRIVER}" emit "${_anchor}" --target flow -o "${CMAKE_CURRENT_BINARY_DIR}/flow" --replace
+        DEPENDS "${_anchor}/anchor.json" ${_helpers} VERBATIM)
+    endif()
     add_custom_target(${name}_flow_artifacts DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/flow/generated.json")
   endif()
   if(PYC_EXAMPLE_RUN_TARGET)
@@ -315,6 +350,9 @@ function(pycircuit_add_example name)
       message(FATAL_ERROR "Run one example directory, not the aggregate example catalog")
     endif()
     add_custom_target(pycircuit_simulation_artifacts DEPENDS ${name}_${PYC_EXAMPLE_RUN_TARGET}_artifacts)
+  endif()
+  if(PYC_EXAMPLE_IR STREQUAL "structured")
+    return()
   endif()
   # A selected execution-model entry has a typed input protocol, not a second
   # author-written System. The installed public run adapter consumes it.

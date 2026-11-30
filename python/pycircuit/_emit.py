@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Mapping
@@ -10,7 +11,11 @@ from pathlib import Path
 
 from ._driver import _DriverError, _validate_published_program
 from ._generated_bundle import _execution_metadata, _relative_file_path
-from ._native_verify import native_helper, verify_program_owner
+from ._native_verify import (
+    native_helper,
+    verify_program_owner,
+    verify_structured_program_owner,
+)
 from ._publication import (
     _paths_conflict,
     _paths_for,
@@ -18,6 +23,7 @@ from ._publication import (
     _publication_owner_generated,
     _PublicationInput,
     _PublicationOutput,
+    _PublicationError,
     _publish_directory,
     _read_journal,
     _require_initialized_control,
@@ -256,7 +262,12 @@ def emit_command(
     output: str | Path,
     replace: bool = False,
     rtl_mode: str = "managed",
+    input_stage: str | None = None,
 ):
+    if input_stage not in (None, "gfir"):
+        raise _DriverError("emit input stage must be gfir when supplied")
+    if input_stage == "gfir" and target != "flow":
+        raise _DriverError("--input-stage gfir requires --target flow")
     if target not in {"cpp", "verilog", "flow"}:
         raise _DriverError("emit target must be cpp, verilog or flow")
     if rtl_mode not in {"managed", "physical"}:
@@ -272,6 +283,10 @@ def emit_command(
     if destination.exists() or destination.is_symlink():
         _require_initialized_control(_paths_for(destination, fs), fs)
     helper = native_helper("emit")
+    if input_stage == "gfir":
+        return _emit_flow_from_gfir(
+            source, destination, replace=replace, filesystem=fs
+        )
     if target == "flow":
         return _emit_flow_from_anchor(
             source, destination, replace=replace, filesystem=fs
@@ -350,6 +365,99 @@ def emit_command(
                     filesystem=fs,
                     locks=locks,
                 )
+
+
+def _validate_gfir_input(path: Path, owner: Mapping[str, object]) -> None:
+    actual = verify_structured_program_owner(path)
+    if actual != dict(owner):
+        raise _PublicationError("structured GFIR input owner does not match")
+
+
+def _emit_flow_from_gfir(
+    source: Path,
+    destination: Path,
+    *,
+    replace: bool,
+    filesystem: _PublicationFileSystem,
+) -> None:
+    """Emit flow C++ from one natively verified Structured GFIR directory."""
+
+    fs = filesystem
+    owner = verify_structured_program_owner(source)
+    control = _paths_for(source, fs).control
+    managed = fs.kind(control) is not None
+    inputs = (
+        [_PublicationInput(source, owner, _validate_gfir_input, _validate_gfir_input)]
+        if managed
+        else []
+    )
+    with tempfile.TemporaryDirectory(prefix="pycircuit-emit-gfir-") as temporary:
+        snapshot = Path(temporary).resolve() / "gfir"
+
+        def capture(path: Path):
+            if path.is_dir():
+                shutil.copytree(path, snapshot)
+            else:
+                snapshot.write_bytes(_read_stable_file_bytes(path))
+            return verify_structured_program_owner(snapshot)
+
+        with _publication_lock_set(
+            inputs=inputs,
+            outputs=[_PublicationOutput(destination, _validate_emitted_bundle)],
+            filesystem=fs,
+        ) as locks:
+            actual = locks.snapshot(source, capture) if managed else capture(source)
+            if actual != owner:
+                raise _DriverError("structured GFIR owner changed while capturing")
+            emitted = subprocess.run(
+                [
+                    str(native_helper("emit")),
+                    str(snapshot),
+                    "--input-stage",
+                    "gfir",
+                    "--target",
+                    "flow",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if emitted.returncode:
+                detail = " ".join((emitted.stderr or emitted.stdout).split())
+                raise _DriverError(f"native emit rejected Structured GFIR: {detail}")
+            payload = json.loads(emitted.stdout)
+            if (
+                payload["entry_source"] != owner["source"]
+                or payload["entry"]["definition"] != owner["definition"]
+            ):
+                raise _DriverError("native emission does not match the GFIR owner")
+            files, receipt = _target_files(payload, "flow")
+            generated_owner = _publication_owner_generated(
+                **payload["entry_source"],
+                definition=payload["entry"]["definition"],
+                target="flow",
+            )
+
+            def build(stage: Path) -> None:
+                for relative, (text, _role) in files.items():
+                    path = stage / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text, encoding="utf-8")
+                (stage / "generated.json").write_text(
+                    json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+            return _publish_directory(
+                destination,
+                owner=generated_owner,
+                build=build,
+                validate=_validate_emitted_bundle,
+                replace=replace,
+                filesystem=fs,
+                locks=locks,
+            )
 
 
 def _emit_flow_from_anchor(

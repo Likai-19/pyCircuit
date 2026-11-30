@@ -40,6 +40,22 @@ Operation *orderedStatementOwner(Operation *op) {
   return isa_and_nonnull<RuleOp, MethodOp>(owner) ? owner : nullptr;
 }
 
+bool isInGuardRegion(Operation *op) {
+  for (Operation *current = op; current; current = current->getParentOp()) {
+    Operation *parent = current->getParentOp();
+    if (auto rule = dyn_cast_or_null<RuleOp>(parent)) {
+      if (!rule.getGuard().empty() &&
+          current->getParentRegion() == &rule.getGuard().front())
+        return true;
+    } else if (auto method = dyn_cast_or_null<MethodOp>(parent)) {
+      if (!method.getGuard().empty() &&
+          current->getParentRegion() == &method.getGuard().front())
+        return true;
+    }
+  }
+  return false;
+}
+
 LogicalResult verifyOrderedTerminator(Operation *op, Region &body) {
   if (body.front().empty() || !isa<YieldOp>(body.front().back()))
     return op->emitOpError("ordered body must end with sac.yield");
@@ -602,6 +618,8 @@ void CallOp::print(OpAsmPrinter &printer) {
 LogicalResult CallOp::verify() {
   if (!isValueOwner((*this)->getParentOp()))
     return emitOpError("requires a module graph or ordered body");
+  if (isInGuardRegion(getOperation()))
+    return emitOpError("calls are forbidden in guards");
   bool self = static_cast<bool>(getSelfAttr());
   bool hasReceiver = static_cast<bool>(getReceiver());
   if (self == hasReceiver)
@@ -631,6 +649,8 @@ LogicalResult CallOp::verify() {
           "port requires a nonnegative memory result access");
   }
   if (self) {
+    if (!isOrderedOwner((*this)->getParentOp()))
+      return emitOpError("self method calls require an ordered body");
     auto module = (*this)->getParentOfType<ModuleOp>();
     if (!module)
       return emitOpError("self call requires an enclosing sac.module");
@@ -844,6 +864,8 @@ void StoreOp::print(OpAsmPrinter &printer) {
 LogicalResult StoreOp::verify() {
   if (!isOrderedOwner((*this)->getParentOp()))
     return emitOpError("requires an ordered Rule, Method, If, Match or Loop body");
+  if (isInGuardRegion(getOperation()))
+    return emitOpError("state stores are forbidden in guards");
   if (auto fields = getFieldsAttr())
     if (fields.empty() || llvm::any_of(fields, [](Attribute field) {
           return cast<StringAttr>(field).getValue().empty();
@@ -1001,6 +1023,8 @@ void IfOp::print(OpAsmPrinter &printer) {
 LogicalResult IfOp::verify() {
   if (!isOrderedOwner((*this)->getParentOp()))
     return emitOpError("requires an ordered body");
+  if (isInGuardRegion(getOperation()))
+    return emitOpError("control flow is forbidden in guards");
   for (Region *arm : {&getThenBody(), &getElseBody()})
     if (!arm->hasOneBlock() || arm->front().getNumArguments() != 0)
       return emitOpError("each arm requires one block without arguments");
@@ -1091,6 +1115,8 @@ void MatchOp::print(OpAsmPrinter &printer) {
 LogicalResult MatchOp::verify() {
   if (!isOrderedOwner((*this)->getParentOp()))
     return emitOpError("requires an ordered body");
+  if (isInGuardRegion(getOperation()))
+    return emitOpError("control flow is forbidden in guards");
   ArrayRef<int32_t> counts = getCaseCounts();
   if (counts.empty())
     return emitOpError("requires at least one case region");
@@ -1151,6 +1177,8 @@ void LoopOp::print(OpAsmPrinter &printer) {
 LogicalResult LoopOp::verify() {
   if (!isa<RuleOp, MethodOp, IfOp, MatchOp, LoopOp>((*this)->getParentOp()))
     return emitOpError("requires an ordered body");
+  if (isInGuardRegion(getOperation()))
+    return emitOpError("loops are forbidden in guards");
   if (getTripCountAttr().getInt() < 0)
     return emitOpError("range requires a nonnegative i64 trip count");
   if (getNumResults() != getInitial().size() + 1 ||
@@ -1198,7 +1226,16 @@ LogicalResult OrdinalOp::verify() {
 LogicalResult GuardOp::verify() {
   if (!orderedStatementOwner(getOperation()))
     return emitOpError("requires a Rule or Method body");
+  if (isInGuardRegion(getOperation()))
+    return emitOpError("guard statements are forbidden in guard regions");
   return success();
+}
+
+void GuardOp::getEffects(
+    llvm::SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  // Guard controls whether the enclosing transaction continues. It records no
+  // check event, but generic transforms must not erase or freely reorder it.
+  effects.emplace_back(MemoryEffects::Write::get());
 }
 
 ParseResult EffectOp::parse(OpAsmParser &parser, OperationState &result) {
@@ -1243,6 +1280,8 @@ void EffectOp::print(OpAsmPrinter &printer) {
 LogicalResult EffectOp::verify() {
   if (!orderedStatementOwner(getOperation()))
     return emitOpError("effect requires a Rule or Method body");
+  if (isInGuardRegion(getOperation()))
+    return emitOpError("effects are forbidden in guards");
   if (getKind() == "assert") {
     if (getValues().size() != 1 || !isa<ac::BitsType>(getValues().front().getType()) ||
         getSpecAttr())
@@ -1329,11 +1368,13 @@ ParseResult RuleOp::parse(OpAsmParser &parser, OperationState &result) {
   if (parser.parseOptionalAttrDictWithKeyword(result.attributes))
     return failure();
   // The guard region is declared after the body region, so parse it into a
-  // scratch region and append it behind the body only when written.
+  // scratch region and append it behind the body only when written. Its entry
+  // arguments are the same captures as the body.
   std::unique_ptr<Region> guardRegion;
   if (succeeded(parser.parseOptionalKeyword("guard"))) {
     guardRegion = std::make_unique<Region>();
-    if (parser.parseRegion(*guardRegion))
+    if (parser.parseRegion(*guardRegion, captureArguments,
+                           /*enableNameShadowing=*/true))
       return failure();
   }
   if (parser.parseArrowTypeList(resultTypes))
@@ -1412,8 +1453,10 @@ LogicalResult RuleOp::verify() {
 LogicalResult RuleOp::verifyRegions() {
   if (!getGuard().empty()) {
     Region &guard = getGuard().front();
-    if (!guard.hasOneBlock() || guard.front().getNumArguments() != 0)
-      return emitOpError("the guard region requires one block without arguments");
+    if (!guard.hasOneBlock() ||
+        !llvm::equal(guard.front().getArgumentTypes(),
+                     getBody().front().getArgumentTypes()))
+      return emitOpError("guard entry arguments must match the body");
     if (failed(verifyOrderedTerminator(*this, guard)))
       return failure();
   }
@@ -1439,10 +1482,13 @@ ParseResult MethodOp::parse(OpAsmParser &parser, OperationState &result) {
   }
   if (parser.parseOptionalAttrDictWithKeyword(result.attributes))
     return failure();
+  SmallVector<OpAsmParser::Argument> blockArguments(arguments);
+  blockArguments.append(captureArguments.begin(), captureArguments.end());
   std::unique_ptr<Region> guardRegion;
   if (succeeded(parser.parseOptionalKeyword("guard"))) {
     guardRegion = std::make_unique<Region>();
-    if (parser.parseRegion(*guardRegion))
+    if (parser.parseRegion(*guardRegion, blockArguments,
+                           /*enableNameShadowing=*/true))
       return failure();
   }
   if (parser.parseArrowTypeList(resultTypes))
@@ -1453,8 +1499,6 @@ ParseResult MethodOp::parse(OpAsmParser &parser, OperationState &result) {
   result.addAttribute("function_type",
                       TypeAttr::get(parser.getBuilder().getFunctionType(
                           inputs, resultTypes)));
-  SmallVector<OpAsmParser::Argument> blockArguments(arguments);
-  blockArguments.append(captureArguments.begin(), captureArguments.end());
   Region &body = *result.addRegion();
   if (parser.parseRegion(body, blockArguments,
                          /*enableNameShadowing=*/true))
@@ -1530,8 +1574,10 @@ LogicalResult MethodOp::verify() {
 LogicalResult MethodOp::verifyRegions() {
   if (!getGuard().empty()) {
     Region &guard = getGuard().front();
-    if (!guard.hasOneBlock() || guard.front().getNumArguments() != 0)
-      return emitOpError("the guard region requires one block without arguments");
+    if (!guard.hasOneBlock() ||
+        !llvm::equal(guard.front().getArgumentTypes(),
+                     getBody().front().getArgumentTypes()))
+      return emitOpError("guard entry arguments must match the body");
     if (failed(verifyOrderedTerminator(*this, guard)))
       return failure();
   }

@@ -472,8 +472,10 @@ public:
   Importer(const CapturedSource &source, DictionaryAttr owner,
            const SourceHeaderRegistry &headers,
            const SourceRuleWritesAnalysis &ruleWrites,
-           std::function<InFlightDiagnostic()> error)
+           std::function<InFlightDiagnostic()> error,
+           bool structuredSource = false)
       : source(source), owner(owner), headers(headers), ruleWrites(ruleWrites),
+        structuredSource(structuredSource),
         error([this, error = std::move(error)] {
           diagnosticFailed = true;
           return error();
@@ -790,6 +792,7 @@ private:
       llvm::StringMap<Instance *> &instances);
   LogicalResult emitBehavioral(ModuleDecl &decl);
   LogicalResult emitSourceTransactions(ModuleDecl &decl);
+  LogicalResult emitStructuredModule(ModuleDecl &decl);
   FailureOr<std::optional<Value>> sourceEffectExpression(
       const AstNode &node, OpBuilder &at, FlatSymbolRefAttr owner,
       llvm::StringMap<Value> &values,
@@ -1106,6 +1109,7 @@ private:
   DictionaryAttr owner;
   const SourceHeaderRegistry &headers;
   const SourceRuleWritesAnalysis &ruleWrites;
+  bool structuredSource = false;
   bool diagnosticFailed = false;
   std::function<InFlightDiagnostic()> error;
   OpBuilder b;
@@ -1180,6 +1184,7 @@ ArrayAttr portNames(OpBuilder &b, ArrayRef<Port> ports);
 #include "PythonImportValueHelpers.inc"
 #include "PythonImportSourceCalls.inc"
 #include "PythonImportTransactions.inc"
+#include "StructuredSourceModule.inc"
 
 std::optional<ac::detail::ValueKind>
 Importer::annotationKind(const AstNode &node) {
@@ -5065,6 +5070,8 @@ LogicalResult Importer::emitModule(ModuleDecl &decl) {
             declaration, NestedRulePhase::Future, false, behavioralRules.contains(name)}).second)
       return error() << "duplicate nested Rule declaration";
   }
+  if (structuredSource)
+    return emitStructuredModule(decl);
   if (decl.transactionEffects)
     return emitSourceTransactions(decl);
   if (decl.behavioral)
@@ -6314,7 +6321,7 @@ LogicalResult Importer::prepare() {
   for (Operation &declaration : body->getBody()->getOperations())
     if (auto name = SymbolTable::getSymbolName(&declaration))
       cloned.insert(FlatSymbolRefAttr::get(b.getContext(), name.getValue()));
-  if (llvm::any_of(modules,
+  if (!structuredSource && llvm::any_of(modules,
                    [](const ModuleDecl &decl) { return decl.persistent; })) {
     // Lowering selects a plain DFF only after proving an unconditional local
     // update; every other leaf retains DFFE. Both canonical primitives are
@@ -6375,6 +6382,19 @@ FailureOr<StringRef> Importer::fourStatePattern(const AstNode &node) {
 }
 
 FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
+  if (structuredSource) {
+    SmallVector<Attribute> imports;
+    if (auto interfaces = (*body)->getAttrOfType<ArrayAttr>("ac.interfaces"))
+      for (Attribute raw : interfaces)
+        if (raw != owner)
+          imports.push_back(raw);
+    (*body)->setAttr("sac.unit_kind", b.getStringAttr("implementation"));
+    (*body)->setAttr("sac.stage", b.getStringAttr("source"));
+    (*body)->setAttr("sac.imports", b.getArrayAttr(imports));
+    (*body)->removeAttr("ac.unit_kind");
+    (*body)->removeAttr("ac.stage");
+    (*body)->removeAttr("ac.interfaces");
+  }
   grantProof =
       std::make_unique<OwnerEnableProof>(*body, ruleWrites.spentWork());
   for (ModuleDecl &decl : modules)
@@ -6385,7 +6405,8 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
     if (entry.second->state == 0) pendingHelpers.push_back(entry.second.get());
   for (auto *helper : pendingHelpers)
     if (failed(lowerValueHelper(*helper))) return failure();
-  for (auto [index, pair] : llvm::enumerate(ruleWrites.pendingPairs())) {
+  if (!structuredSource)
+    for (auto [index, pair] : llvm::enumerate(ruleWrites.pendingPairs())) {
     if (dischargedPairs.contains(index)) continue;
     // Typed effects transfer these ownership obligations to state/call analysis
     // and independent final transaction verification. Only ordinary Rule pairs
@@ -6452,8 +6473,12 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
     return ac::detail::compareClosedSourceStructure(left.get("target"),
                                                     right.get("target")) < 0;
   });
-  (*body)->setAttr("ac.exports", b.getArrayAttr(exports));
-  (*body)->setAttr("ac.import_bindings", b.getArrayAttr(imports));
+  if (structuredSource) {
+    (*body)->setAttr("sac.exports", b.getArrayAttr(exports));
+  } else {
+    (*body)->setAttr("ac.exports", b.getArrayAttr(exports));
+    (*body)->setAttr("ac.import_bindings", b.getArrayAttr(imports));
+  }
   return std::move(body);
 }
 
@@ -6469,7 +6494,8 @@ std::unique_ptr<SourceDeclarationContext> createSourceDeclarationContext(
   transport->getContext()->getOrLoadDialect<scf::SCFDialect>();
   return std::make_unique<SourceDeclarationContext>(std::make_unique<Importer>(
       source, inputs.owner, *inputs.headers, writes,
-      [transport] { return transport->emitError(); }));
+      [transport] { return transport->emitError(); },
+      transport->hasAttr("sac.request")));
 }
 
 namespace {
@@ -6488,9 +6514,11 @@ public:
   }
   void runOnOperation() override {
     auto transport = getOperation();
+    bool structured = transport->hasAttr("sac.request");
     auto &bindings = getAnalysis<SourceMemoryBindingsAnalysis>();
     auto result = bindings.lower(owner, *headers);
-    if (failed(result) || failed(::acir::normalizeSourceControlFlow(**result)) ||
+    if (failed(result) ||
+        (!structured && failed(::acir::normalizeSourceControlFlow(**result))) ||
         failed(verify(**result))) {
       signalPassFailure();
       return;

@@ -651,6 +651,8 @@ LogicalResult CallOp::verify() {
           "port requires a nonnegative memory result access");
   }
   if (self) {
+    if (!isOrderedOwner((*this)->getParentOp()))
+      return emitOpError("self method calls require an ordered body");
     auto module = (*this)->getParentOfType<ModuleOp>();
     if (!module)
       return emitOpError("self call requires an enclosing gfir.module");
@@ -1219,6 +1221,13 @@ LogicalResult GuardOp::verify() {
   if (!orderedStatementOwner(getOperation()))
     return emitOpError("requires a Rule or Method body");
   return success();
+}
+
+void GuardOp::getEffects(
+    llvm::SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  // Guard controls whether the enclosing transaction continues. It records no
+  // check event, but generic transforms must not erase or freely reorder it.
+  effects.emplace_back(MemoryEffects::Write::get());
 }
 
 ParseResult EffectOp::parse(OpAsmParser &parser, OperationState &result) {

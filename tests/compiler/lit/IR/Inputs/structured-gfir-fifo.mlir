@@ -5,7 +5,7 @@
 !FifoResult = !ac.struct<"FifoResult">
 !QueueOfWord = !ac.queue<!word>
 #receive_registration = {site = {definition = @receive, ast_path = [{kind = "index", value = 2 : i64}]}, expansion = []}
-#receive_site = {site = {definition = @receive, ast_path = [{kind = "index", value = 3 : i64}]}, invocation = [], ordinal = 0 : i64}
+#receive_site = {site = {definition = @receive, ast_path = [{kind = "index", value = 3 : i64}]}, expansion = []}
 #receive_observation = {invocation = [], ordinal = 0 : i64, owner = "root", registration = #receive_registration, site = #receive_site}
 #receive_span = {path = "response.py", line = 21 : i64, column = 5 : i64, end_line = 21 : i64, end_column = 31 : i64}
 #receive_spec = {event = "status", items = [{kind = "value", ordinal = 0 : i64}, {kind = "value", ordinal = 1 : i64}, {kind = "value", ordinal = 2 : i64}], level = "info"}

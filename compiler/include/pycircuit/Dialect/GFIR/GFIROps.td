@@ -301,7 +301,8 @@ def GFIR_OrdinalBitsOp : GFIR_Op<"ordinal_bits", [MemoryEffects<[]>]> {
   let hasVerifier = 1;
 }
 
-def GFIR_GuardOp : GFIR_Op<"guard", [MemoryEffects<[]>]> {
+def GFIR_GuardOp : GFIR_Op<"guard", [
+    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Stop the enclosing rule here when the predicate is false";
   let description = [{
     A guard is a statement: when the predicate is false the enclosing rule

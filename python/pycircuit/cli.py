@@ -23,6 +23,7 @@ def _cmd_emit(args: argparse.Namespace) -> int:
         emit_command(
             final=args.final,
             target=args.target,
+            input_stage=args.input_stage,
             rtl_mode=args.rtl_mode,
             output=args.output,
             replace=args.replace,
@@ -54,6 +55,7 @@ def _cmd_compile(args: argparse.Namespace) -> int:
             output=args.output,
             package_prefix=args.package_prefix,
             interface_units=args.interface_units,
+            ir=args.ir,
             replace=args.replace,
         )
     except (
@@ -82,6 +84,7 @@ def _cmd_link(args: argparse.Namespace) -> int:
             parameters=args.parameters,
             reset_semantics=args.reset_semantics,
             execution=args.execution,
+            ir=args.ir,
             replace=args.replace,
             target=args.target,
             from_anchor=args.from_anchor,
@@ -110,6 +113,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         run_command(
             source=args.source,
             target=args.target,
+            ir=args.ir,
             build_dir=args.build_dir,
             toolchain=args.toolchain,
             cycles=args.cycles,
@@ -249,6 +253,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Republish the target under the same owner and artifact kind",
     )
+    compile_units.add_argument("--ir", choices=("acir", "sac"), default="acir")
     compile_units.set_defaults(fn=_cmd_compile)
 
     link_program = sub.add_parser(
@@ -256,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Link an explicitly listed unit closure into one verified final design.",
     )
     link_program.add_argument("--execution", choices=("timing", "functional"))
+    link_program.add_argument("--ir", choices=("acir", "structured"), default="acir")
     link_program.add_argument(
         "units",
         nargs="*",
@@ -296,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     emit.add_argument("final")
     emit.add_argument("--target", choices=("cpp", "verilog", "flow"), required=True)
+    emit.add_argument("--input-stage", choices=("gfir",), default=None)
     emit.add_argument("--rtl-mode", choices=("managed", "physical"), default="managed")
     emit.add_argument("-o", dest="output", required=True)
     emit.add_argument("--replace", action="store_true")
@@ -304,6 +311,7 @@ def main(argv: list[str] | None = None) -> int:
         "run", help="Build and simulate a closed source system.", allow_abbrev=False
     )
     run.add_argument("--execution", choices=("functional", "timing"))
+    run.add_argument("--ir", choices=("acir", "structured"), default="acir")
     run.add_argument("--model", help="Declared model entry for a typed request stream")
     run.add_argument(
         "--memory",

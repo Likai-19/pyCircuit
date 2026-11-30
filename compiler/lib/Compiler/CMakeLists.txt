@@ -15,6 +15,7 @@ add_acir_library(ACIRSourceCompiler SOURCES
   SourceDeclarationContext.cpp
   SourceEntryBoundary.cpp
   SourceLink.cpp
+  StructuredLink.cpp
   SourceNamespace.cpp
   SourceMemoryBindings.cpp
   SourceRuleWrites.cpp
@@ -23,6 +24,7 @@ add_acir_library(ACIRSourceCompiler SOURCES
   TableQueryStages.cpp
   LINK_LIBRARIES
     ACIRDialect
+    SACDialect
     ACIRAnalysis
     GFIRValidation
     HWIRValidation
@@ -53,6 +55,7 @@ add_acir_library(ACIRCodegen SOURCES
   HardwareEmitFlowDefinition.cpp
   HardwareEmitVerilogFaults.cpp
   HardwareEmitVerilogDefinition.cpp
+  StructuredFlowEmit.cpp
   LINK_LIBRARIES ACIRDialect ACIRAnalysis HWIRValidation MLIRParser
 )
 target_include_directories(ACIRCodegen PUBLIC

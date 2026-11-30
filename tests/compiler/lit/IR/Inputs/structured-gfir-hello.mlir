@@ -1,7 +1,7 @@
 #w8 = #ac.static_expr<{kind = "literal", value = {kind = "integer", value = #ac.math_int<8>}, origin = {site = {definition = @HelloCounter, ast_path = []}, expansion = []}, location = {path = "hello_counter.py", line = 1 : i64, column = 1 : i64, end_line = 1 : i64, end_column = 2 : i64}}>
 !b8 = !ac.bits<#w8>
 #registration = {site = {definition = @HelloCounter, ast_path = [{kind = "index", value = 3 : i64}]}, expansion = []}
-#obs_site = {site = {definition = @HelloCounter, ast_path = [{kind = "index", value = 4 : i64}]}, invocation = [], ordinal = 0 : i64}
+#obs_site = {site = {definition = @HelloCounter, ast_path = [{kind = "index", value = 4 : i64}]}, expansion = []}
 #observation = {invocation = [], ordinal = 0 : i64, owner = "root", registration = #registration, site = #obs_site}
 #spec = {event = "count", items = [{kind = "value", ordinal = 0 : i64}], level = "info"}
 #log_span = {path = "hello_counter.py", line = 7 : i64, column = 5 : i64, end_line = 7 : i64, end_column = 24 : i64}

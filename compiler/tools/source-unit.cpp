@@ -1,5 +1,7 @@
 #include "Compiler/SourceUnit.h"
+#include "Compiler/StructuredSource.h"
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
+#include "pycircuit/Dialect/SAC/SACDialect.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -33,6 +35,13 @@ llvm::cl::opt<std::string> depsOutput("deps-out", llvm::cl::init(""));
 llvm::cl::opt<std::string> sourceImportOutput(
     "source-import-out", llvm::cl::init(""),
     llvm::cl::desc("Retain reproduction post-Lower, pre-Simplify IR text"));
+enum class SourceIRKind { ACIR, SAC };
+llvm::cl::opt<SourceIRKind> sourceIRKind(
+    "ir", llvm::cl::init(SourceIRKind::ACIR),
+    llvm::cl::desc("Source unit representation"),
+    llvm::cl::values(clEnumValN(SourceIRKind::ACIR, "acir", "legacy source ACIR"),
+                     clEnumValN(SourceIRKind::SAC, "sac",
+                                "structured source ACIR")));
 
 void printNonfatalDiagnostic(const mlir::Diagnostic &diagnostic) {
   llvm::errs() << diagnostic.getLocation() << ": ";
@@ -126,7 +135,8 @@ std::string jsonString(llvm::StringRef value) {
 bool writeConsumedDependencies(mlir::ModuleOp body,
                                mlir::DictionaryAttr owner,
                                llvm::StringRef path) {
-  auto interfaces = body->getAttrOfType<mlir::ArrayAttr>("ac.interfaces");
+  auto interfaces = body->getAttrOfType<mlir::ArrayAttr>(
+      body->hasAttr("sac.unit_kind") ? "sac.imports" : "ac.interfaces");
   auto ownerPackage = owner.getAs<mlir::StringAttr>("package");
   auto ownerPath = owner.getAs<mlir::StringAttr>("path");
   if (!interfaces || !ownerPackage || !ownerPath)
@@ -240,8 +250,8 @@ int main(int argc, char **argv) {
   llvm::cl::ParseCommandLineOptions(argc, argv,
                                     "isolated pyCircuit source-unit harness\n");
   mlir::DialectRegistry dialects;
-  dialects.insert<acir::ac::ACIRDialect, mlir::arith::ArithDialect,
-                  mlir::func::FuncDialect>();
+  dialects.insert<acir::ac::ACIRDialect, acir::sac::SACDialect,
+                  mlir::arith::ArithDialect, mlir::func::FuncDialect>();
   mlir::MLIRContext context(dialects);
   mlir::ScopedDiagnosticHandler nonfatalDiagnostics(
       &context, [](mlir::Diagnostic &diagnostic) {
@@ -267,8 +277,15 @@ int main(int argc, char **argv) {
   auto emitError = [&] {
     return mlir::emitError(mlir::UnknownLoc::get(&context));
   };
-  auto registry =
-      acir::compiler::SourceHeaderRegistry::create(&context, headers, emitError);
+  // The legacy registry validates ac.* interface envelopes. The initial SAC
+  // frontend does not yet resolve cross-unit references, so do not run that
+  // unrelated validator on sac.module.import artifacts. Such references remain
+  // an explicit frontend capability gap rather than acquiring ACIR semantics.
+  auto registry = sourceIRKind == SourceIRKind::SAC
+                      ? acir::compiler::SourceHeaderRegistry::create(
+                            &context, {}, emitError)
+                      : acir::compiler::SourceHeaderRegistry::create(
+                            &context, headers, emitError);
   if (mlir::failed(registry))
     return 1;
   mlir::Builder builder(&context);
@@ -277,8 +294,16 @@ int main(int argc, char **argv) {
       builder.getNamedAttr("path", builder.getStringAttr(sourcePath)),
   });
   bool retainSourceImport = sourceImportOutput.getNumOccurrences() != 0;
-  auto result = acir::compiler::compilePythonSourceUnit(
-      *capture, owner, *registry, emitError, retainSourceImport);
+  if (sourceIRKind == SourceIRKind::SAC && retainSourceImport) {
+    llvm::errs() << "--source-import-out is specific to the legacy ACIR pipeline\n";
+    return 1;
+  }
+  auto result = sourceIRKind == SourceIRKind::SAC
+                    ? acir::compiler::compileStructuredPythonSourceUnit(
+                          *capture, owner, *registry, emitError)
+                    : acir::compiler::compilePythonSourceUnit(
+                          *capture, owner, *registry, emitError,
+                          retainSourceImport);
   if (mlir::failed(result) || mlir::failed(mlir::verify(*result->body)) ||
       mlir::failed(mlir::verify(*result->interface)))
     return 1;
