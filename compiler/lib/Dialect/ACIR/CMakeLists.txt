@@ -136,6 +136,7 @@ add_dependencies(ACIRAnalysis
 target_link_libraries(ACIRAnalysis PUBLIC
   ACIRCore
   ACIRDialect
+  SACDialect
   PycircuitStateInterfaces
   LLVMCore
   MLIRArithDialect

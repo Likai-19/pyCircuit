@@ -109,7 +109,11 @@ LogicalResult verifyNamespaceTargetCategory(Operation *declaration,
   if (!declaration || !target)
     return emitError() << "namespace target has no declaration: " << target;
   if (isa<ac::TypeAliasOp, ac::ConstantOp, ac::StructOp, ac::EnumOp,
-          ac::ModuleOp, ac::ModuleImportOp>(declaration))
+          ac::ModuleOp, ac::ModuleImportOp>(declaration) ||
+      // A SAC interface publishes its module as `sac.module.import`. It is
+      // classified by registered name: this layer carries no SAC operation
+      // classes.
+      declaration->getName().getStringRef() == "sac.module.import")
     return success();
   if (auto helper = dyn_cast<func::FuncOp>(declaration)) {
     auto kind = helper->getAttrOfType<StringAttr>("ac.helper_kind");

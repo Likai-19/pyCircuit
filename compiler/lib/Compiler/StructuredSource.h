@@ -11,6 +11,12 @@ mlir::FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
     mlir::ModuleOp transport, mlir::DictionaryAttr sourceOwner,
     const SourceHeaderRegistry &headers, ac::detail::EmitError emitError);
 
+// Derive a unit's published interface from its implementation body. The
+// producer publishes this result and the linker recomputes it to reject a
+// stale interface, so both must share one extraction.
+mlir::FailureOr<mlir::OwningOpRef<mlir::ModuleOp>>
+extractStructuredSourceInterface(mlir::ModuleOp body);
+
 } // namespace acir::compiler
 
 #endif // ACIR_LIB_COMPILER_STRUCTUREDSOURCE_H

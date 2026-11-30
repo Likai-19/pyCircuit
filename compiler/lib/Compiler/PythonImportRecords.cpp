@@ -923,6 +923,13 @@ private:
                            llvm::StringSet<> &owners, AstNode &returned,
                            size_t begin = 0,
                            size_t end = std::numeric_limits<size_t>::max());
+  LogicalResult structuredIfStatement(const AstNode &statement, OpBuilder &at,
+                                      FlatSymbolRefAttr symbol,
+                                      BranchEnvironment &environment);
+  LogicalResult structuredStatements(const AstNode &parent, StringRef field,
+                                     OpBuilder &at, FlatSymbolRefAttr symbol,
+                                     BranchEnvironment &environment,
+                                     AstNode &returned);
   LogicalResult moduleStatement(const ModuleDecl &decl, size_t ordinal,
                                 OpBuilder &at, llvm::StringMap<Value> &values,
                                 llvm::StringMap<BindingBoundary> &boundaries,
@@ -1185,6 +1192,7 @@ ArrayAttr portNames(OpBuilder &b, ArrayRef<Port> ports);
 #include "PythonImportSourceCalls.inc"
 #include "PythonImportTransactions.inc"
 #include "StructuredSourceModule.inc"
+#include "StructuredSourceStatements.inc"
 
 std::optional<ac::detail::ValueKind>
 Importer::annotationKind(const AstNode &node) {
@@ -2423,6 +2431,19 @@ LogicalResult Importer::stageImports() {
     auto symbol = FlatSymbolRefAttr::get(b.getContext(), name.getValue());
     if (!cloned.insert(symbol).second)
       return;
+    if (structuredSource && isa<func::FuncOp>(declaration)) {
+      // MLIR requires a visible function symbol for func.call even though the
+      // owning definition belongs to another unit.  Publish only an external
+      // declaration, retaining the provider's exact signature and contract.
+      OperationState external(declaration->getLoc(), "func.func");
+      NamedAttrList attrs(declaration->getAttrs());
+      attrs.set("ac.declaration_role", b.getStringAttr("import_snapshot"));
+      attrs.set("sym_visibility", b.getStringAttr("private"));
+      external.addAttributes(attrs.getAttrs());
+      external.addRegion();
+      body->getBody()->push_back(Operation::create(external));
+      return;
+    }
     Operation *canonical = headers.lookupDeclaration(symbol);
     Operation *copy = (canonical ? canonical : declaration)->clone();
     copy->setAttr("ac.declaration_role", b.getStringAttr("import_snapshot"));
@@ -2430,15 +2451,25 @@ LogicalResult Importer::stageImports() {
   };
   for (auto &entry : names)
     if (entry.second.declaration &&
-        (entry.second.provider || entry.second.builtin))
+        (entry.second.provider || entry.second.builtin)) {
+      // SAC calls remain symbolic references to the owning unit.  Nominal and
+      // constant snapshots stay available to local analysis, but copying a
+      // helper definition would create a second definition authority.
+      if (structuredSource &&
+          isa<ac::ModuleImportOp>(entry.second.declaration))
+        continue;
       retain(entry.second.declaration);
+    }
   for (auto header : headers.suppliedHeaders()) {
     auto provider = header->getAttrOfType<DictionaryAttr>("ac.source_owner");
     if (!llvm::is_contained(dependencies, provider))
       continue;
-    for (Operation &declaration : header.getBody()->getOperations())
+    for (Operation &declaration : header.getBody()->getOperations()) {
+      if (structuredSource && isa<ac::ModuleImportOp>(declaration))
+        continue;
       if (isa<ac::ModuleImportOp, ac::StructOp, ac::EnumOp, ac::ConstantOp, func::FuncOp>(declaration))
         retain(&declaration);
+    }
   }
   return success();
 }
@@ -6429,6 +6460,10 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
         item.category != BindingCategory::Helper &&
         item.category != BindingCategory::Constant)
       continue;
+    // Imported declarations are callable through sac.import_bindings, not new
+    // exports owned by this unit.  The provider remains the sole definition.
+    if (structuredSource && item.declaration && item.provider)
+      continue;
     exports.push_back(b.getDictionaryAttr(
         {b.getNamedAttr("name", b.getStringAttr(name)),
          b.getNamedAttr("target", item.symbol),
@@ -6475,6 +6510,7 @@ FailureOr<OwningOpRef<ModuleOp>> Importer::lower() {
   });
   if (structuredSource) {
     (*body)->setAttr("sac.exports", b.getArrayAttr(exports));
+    (*body)->setAttr("sac.import_bindings", b.getArrayAttr(imports));
   } else {
     (*body)->setAttr("ac.exports", b.getArrayAttr(exports));
     (*body)->setAttr("ac.import_bindings", b.getArrayAttr(imports));
