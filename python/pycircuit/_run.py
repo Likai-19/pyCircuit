@@ -66,13 +66,13 @@ def run_command(
     if ir == "structured" and target != "flow":
         raise _DriverError("structured IR currently requires --target flow")
     if ir == "structured" and (
-        execution is not None
-        or model is not None
-        or inputs is not None
-        or memory is not None
+        inputs is not None
+        or execution == "functional"
+        or (memory is None and (execution is not None or model is not None))
+        or (memory is not None and execution != "timing")
     ):
         raise _DriverError(
-            "structured flow currently supports closed System cycle simulation only"
+            "structured flow supports closed Systems or timing/model clocked-memory execution"
         )
     if target == "flow" and (execution == "functional" or inputs is not None):
         raise _DriverError("flow supports cycle-level timing and clocked memory inputs")
