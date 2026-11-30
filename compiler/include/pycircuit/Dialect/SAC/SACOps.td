@@ -21,7 +21,7 @@ class SAC_Op<string mnemonic, list<Trait> traits = []>
 // swaps each op one-to-one and never rewrites bodies.
 
 def SAC_ModuleOp : SAC_Op<"module", [
-    Symbol, SymbolTable, IsolatedFromAbove, SingleBlock,
+    Symbol, SingleBlock,
     RegionKindInterface, HasOnlyGraphRegion]> {
   let summary = "Define one module or system of this source unit";
   let description = [{
@@ -298,7 +298,7 @@ def SAC_YieldOp : SAC_Op<"yield", [Terminator, MemoryEffects<[]>]> {
   let hasVerifier = 1;
 }
 
-def SAC_RuleOp : SAC_Op<"rule", [Symbol, IsolatedFromAbove,
+def SAC_RuleOp : SAC_Op<"rule", [IsolatedFromAbove,
     SingleBlock, RecursiveMemoryEffects]> {
   let summary = "Register an autonomous transaction of the module";
   let description = [{
@@ -317,7 +317,7 @@ def SAC_RuleOp : SAC_Op<"rule", [Symbol, IsolatedFromAbove,
   let hasRegionVerifier = 1;
 }
 
-def SAC_MethodOp : SAC_Op<"method", [Symbol, IsolatedFromAbove,
+def SAC_MethodOp : SAC_Op<"method", [IsolatedFromAbove,
     SingleBlock, RecursiveMemoryEffects]> {
   let summary = "Define an ordered interface running in its caller transaction";
   let description = [{

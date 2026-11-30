@@ -3,6 +3,7 @@
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "pycircuit/Dialect/ACIR/SourceEffects.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/DenseSet.h"
@@ -20,6 +21,20 @@ namespace acir::sac {
 // Cross-unit visibility, interface freshness and acyclic call graphs belong
 // to the unit validator and the link stage.
 // ---------------------------------------------------------------------------
+
+RuleOp findRule(ModuleOp module, FlatSymbolRefAttr name) {
+  for (auto rule : module.getBody().front().getOps<RuleOp>())
+    if (rule.getSymName() == name.getValue())
+      return rule;
+  return {};
+}
+
+MethodOp findMethod(ModuleOp module, StringAttr name) {
+  for (auto method : module.getBody().front().getOps<MethodOp>())
+    if (method.getSymName() == name.getValue())
+      return method;
+  return {};
+}
 
 namespace {
 
@@ -264,17 +279,18 @@ LogicalResult ModuleOp::verifyRegions() {
 
 ParseResult ModuleImportOp::parse(OpAsmParser &parser, OperationState &result) {
   StringAttr name;
-  SmallVector<OpAsmParser::Argument> arguments;
-  SmallVector<Type> resultTypes;
+  SmallVector<Type> inputTypes, resultTypes;
+  // An import has no region, so its inputs print as bare types rather than
+  // region arguments.
   if (parser.parseSymbolName(name, "sym_name", result.attributes) ||
-      parser.parseArgumentList(arguments, OpAsmParser::Delimiter::Paren,
-                               /*allowType=*/true) ||
-      parser.parseArrowTypeList(resultTypes) ||
+      parser.parseLParen())
+    return failure();
+  if (!parser.parseOptionalRParen().succeeded() &&
+      (parser.parseTypeList(inputTypes) || parser.parseRParen()))
+    return failure();
+  if (parser.parseArrowTypeList(resultTypes) ||
       parser.parseOptionalAttrDictWithKeyword(result.attributes))
     return failure();
-  SmallVector<Type> inputTypes;
-  for (const auto &argument : arguments)
-    inputTypes.push_back(argument.type);
   result.addAttribute("function_type",
                       TypeAttr::get(parser.getBuilder().getFunctionType(
                           inputTypes, resultTypes)));
@@ -654,8 +670,7 @@ LogicalResult CallOp::verify() {
     auto module = (*this)->getParentOfType<ModuleOp>();
     if (!module)
       return emitOpError("self call requires an enclosing sac.module");
-    auto method = dyn_cast_or_null<MethodOp>(
-        SymbolTable::lookupSymbolIn(module, interface));
+    MethodOp method = findMethod(module, interface);
     if (!method)
       return emitOpError("self call requires a local Method named by the interface");
     if (method.getFunctionType() != type)
@@ -753,8 +768,7 @@ LogicalResult ResultOp::verify() {
   Operation *owner = (*this)->getParentOp();
   if (!isa<ModuleOp>(owner))
     return emitOpError("requires direct sac.module placement");
-  auto rule = dyn_cast_or_null<RuleOp>(
-      SymbolTable::lookupSymbolIn(owner, getRuleAttr()));
+  RuleOp rule = findRule(cast<ModuleOp>(owner), getRuleAttr());
   if (!rule)
     return emitOpError("requires a local autonomous Rule");
   int64_t ordinal = getOrdinalAttr().getInt();
@@ -1021,8 +1035,9 @@ void IfOp::print(OpAsmPrinter &printer) {
 }
 
 LogicalResult IfOp::verify() {
-  if (!isOrderedOwner((*this)->getParentOp()))
-    return emitOpError("requires an ordered body");
+  if (!isOrderedOwner((*this)->getParentOp()) &&
+      !isa<mlir::func::FuncOp>((*this)->getParentOp()))
+    return emitOpError("requires an ordered body or pure helper");
   if (isInGuardRegion(getOperation()))
     return emitOpError("control flow is forbidden in guards");
   for (Region *arm : {&getThenBody(), &getElseBody()})

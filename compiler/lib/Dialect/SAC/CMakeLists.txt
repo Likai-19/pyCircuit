@@ -13,6 +13,7 @@ add_dependencies(SACDialect
 target_link_libraries(SACDialect PUBLIC
   ACIRCore
   MLIRIR
+  MLIRFuncDialect
   MLIRSideEffectInterfaces
 )
 target_include_directories(SACDialect PRIVATE

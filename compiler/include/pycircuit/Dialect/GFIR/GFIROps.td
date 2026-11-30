@@ -107,7 +107,7 @@ def GFIR_IfOp : GFIR_Op<"if", [SingleBlock, RecursiveMemoryEffects]> {
 }
 
 def GFIR_ModuleOp : GFIR_Op<"module", [
-    Symbol, SymbolTable, IsolatedFromAbove, SingleBlock,
+    Symbol, SingleBlock,
     RegionKindInterface, HasOnlyGraphRegion]> {
   let summary = "Define one structured module of the closed package";
   let description = [{
@@ -343,7 +343,7 @@ def GFIR_YieldOp : GFIR_Op<"yield", [Terminator, MemoryEffects<[]>]> {
   let hasVerifier = 1;
 }
 
-def GFIR_RuleOp : GFIR_Op<"rule", [Symbol, IsolatedFromAbove,
+def GFIR_RuleOp : GFIR_Op<"rule", [IsolatedFromAbove,
     SingleBlock, RecursiveMemoryEffects]> {
   let summary = "Register an ordered autonomous transaction";
   let description = [{
@@ -360,7 +360,7 @@ def GFIR_RuleOp : GFIR_Op<"rule", [Symbol, IsolatedFromAbove,
   let hasRegionVerifier = 1;
 }
 
-def GFIR_MethodOp : GFIR_Op<"method", [Symbol, IsolatedFromAbove,
+def GFIR_MethodOp : GFIR_Op<"method", [IsolatedFromAbove,
     SingleBlock, RecursiveMemoryEffects]> {
   let summary = "Define an ordered interface running in its caller transaction";
   let description = [{

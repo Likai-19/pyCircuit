@@ -5,6 +5,7 @@
 #include "pycircuit/Dialect/ACIR/SourceEffects.h"
 #include "IR/StateDeclarationContracts.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/DenseSet.h"
@@ -128,6 +129,20 @@ LogicalResult StateUpdateOp::verify() {
 // call graphs and the static evaluation order are package-level obligations
 // of the structured analysis and stay out of these verifiers.
 // ---------------------------------------------------------------------------
+
+RuleOp findRule(ModuleOp module, FlatSymbolRefAttr name) {
+  for (auto rule : module.getBody().front().getOps<RuleOp>())
+    if (rule.getSymName() == name.getValue())
+      return rule;
+  return {};
+}
+
+MethodOp findMethod(ModuleOp module, StringAttr name) {
+  for (auto method : module.getBody().front().getOps<MethodOp>())
+    if (method.getSymName() == name.getValue())
+      return method;
+  return {};
+}
 
 namespace {
 
@@ -656,8 +671,7 @@ LogicalResult CallOp::verify() {
     auto module = (*this)->getParentOfType<ModuleOp>();
     if (!module)
       return emitOpError("self call requires an enclosing gfir.module");
-    auto method = dyn_cast_or_null<MethodOp>(
-        SymbolTable::lookupSymbolIn(module, interface));
+    MethodOp method = findMethod(module, interface);
     if (!method)
       return emitOpError("self call requires a local Method named by the interface");
     if (method.getFunctionType() != type)
@@ -754,8 +768,7 @@ LogicalResult ResultOp::verify() {
   Operation *owner = (*this)->getParentOp();
   if (!isa<ModuleOp>(owner))
     return emitOpError("requires direct gfir.module placement");
-  auto rule = dyn_cast_or_null<RuleOp>(
-      SymbolTable::lookupSymbolIn(owner, getRuleAttr()));
+  RuleOp rule = findRule(cast<ModuleOp>(owner), getRuleAttr());
   if (!rule)
     return emitOpError("requires a local autonomous Rule");
   int64_t ordinal = getOrdinalAttr().getInt();
@@ -1021,8 +1034,9 @@ void IfOp::print(OpAsmPrinter &printer) {
 }
 
 LogicalResult IfOp::verify() {
-  if (!isOrderedOwner((*this)->getParentOp()))
-    return emitOpError("requires an ordered body");
+  if (!isOrderedOwner((*this)->getParentOp()) &&
+      !isa<mlir::func::FuncOp>((*this)->getParentOp()))
+    return emitOpError("requires an ordered body or pure helper");
   for (Region *arm : {&getThenBody(), &getElseBody()})
     if (!arm->hasOneBlock() || arm->front().getNumArguments() != 0)
       return emitOpError("each arm requires one block without arguments");

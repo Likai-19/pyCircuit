@@ -13,4 +13,9 @@
 #define GET_OP_CLASSES
 #include "pycircuit/Dialect/SAC/SACOps.h.inc"
 
+namespace acir::sac {
+RuleOp findRule(ModuleOp module, mlir::FlatSymbolRefAttr name);
+MethodOp findMethod(ModuleOp module, mlir::StringAttr name);
+} // namespace acir::sac
+
 #endif // PYCIRCUIT_DIALECT_SAC_SACOPS_H
