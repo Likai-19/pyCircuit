@@ -9,6 +9,7 @@
 #include "FinalEmitFlow.h"
 #include "FinalSourceMap.h"
 #include "HardwareEmitCommon.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
@@ -19,6 +20,7 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <functional>
 #include <limits>
 #include <string>
 #include <utility>
@@ -127,6 +129,14 @@ public:
   }
 
   BodyEmitter(StructuredEmitter &emitter, DefinitionFacts &definition,
+              func::FuncOp helper, llvm::raw_ostream &out)
+      : emitter(emitter), definition(definition), helper(helper), out(out) {
+    for (auto [index, argument] :
+         llvm::enumerate(helper.getBody().front().getArguments()))
+      expressions_[argument] = "pyc_argument_" + std::to_string(index);
+  }
+
+  BodyEmitter(StructuredEmitter &emitter, DefinitionFacts &definition,
               llvm::raw_ostream &out)
       : emitter(emitter), definition(definition), rule(nullptr), out(out) {
     unsigned member = 0;
@@ -146,6 +156,8 @@ private:
   LogicalResult emitRead(gfir::ReadOp read);
   LogicalResult emitWrite(gfir::WriteOp write);
   LogicalResult emitEffect(gfir::EffectOp effect);
+  LogicalResult emitIf(gfir::IfOp branch);
+  LogicalResult emitTableMap(ac::TableMapOp map);
   FailureOr<StateFacts *> state(Value handle);
   FailureOr<std::string> stateValue(StateFacts *state);
   SmallVector<gfir::EffectOp> &observations();
@@ -157,6 +169,7 @@ private:
   DefinitionFacts &definition;
   RuleFacts *rule = nullptr;
   MethodFacts *method = nullptr;
+  func::FuncOp helper;
   llvm::raw_ostream &out;
   DenseMap<Value, Value> captures_;
   DenseMap<Value, std::string> expressions_;
@@ -194,9 +207,11 @@ public:
       }
       return result;
     }
-    if (isa<ac::StructType, ac::EnumType>(type))
+    if (auto record = dyn_cast<ac::StructType>(type))
+      return qualified(record.getName().getValue(), site, true);
+    if (isa<ac::EnumType>(type))
       return site->emitOpError()
-             << "structured flow does not yet emit nominal Struct/Enum declarations";
+             << "structured flow does not yet emit nominal Enum declarations";
     return site->emitOpError() << "type is not supported by structured flow";
   }
 
@@ -205,6 +220,20 @@ public:
     if (!bits)
       return site->emitOpError() << "expected a Bits value";
     return unsignedInteger(bits.getWidth(), site);
+  }
+
+  FailureOr<SmallVector<uint64_t>> extents(ac::TableType table,
+                                            Operation *site) {
+    SmallVector<uint64_t> result;
+    for (Attribute raw : table.getShape()) {
+      auto extent = unsignedInteger(cast<ac::StaticExprAttr>(raw), site);
+      if (failed(extent))
+        return failure();
+      if (*extent == 0)
+        return site->emitOpError() << "table extent must be nonzero";
+      result.push_back(*extent);
+    }
+    return result;
   }
 
   FailureOr<llvm::APInt> integer(ac::StaticExprAttr expression,
@@ -252,31 +281,6 @@ public:
     const uint64_t high = value.getHiBits(64).getZExtValue();
     return "pyc_bits_wide<" + std::to_string(width) + ">(" +
            std::to_string(high) + "ULL, " + std::to_string(low) + "ULL)";
-  }
-
-  FailureOr<std::string> initial(StateFacts &state) {
-    Operation *op = state.op.getInitial().getDefiningOp();
-    if (!op)
-      return state.op.emitOpError() << "state initializer has no definition";
-    if (auto constant = dyn_cast<ac::BitsConstant4Op>(op)) {
-      StringRef pattern = constant.getPattern();
-      if (!llvm::all_of(pattern, [](char bit) { return bit == '0' || bit == '1'; }))
-        return constant.emitOpError() << "two-state flow rejects X/Z literals";
-      llvm::APInt value(pattern.size(), pattern, 2);
-      return bitsLiteral(pattern.size(), value, constant);
-    }
-    if (auto constant = dyn_cast<ac::BitsConstantOp>(op)) {
-      auto value = integer(constant.getValue(), constant);
-      auto width = this->width(constant.getResult().getType(), constant);
-      if (failed(value) || failed(width))
-        return failure();
-      auto literal = bitsLiteral(*width, *value, constant);
-      if (failed(literal))
-        return failure();
-      return *literal;
-    }
-    return op->emitOpError()
-           << "structured flow currently requires a literal state initializer";
   }
 
   FailureOr<std::string> qualified(StringRef symbol, Operation *site,
@@ -369,8 +373,18 @@ public:
     return object.empty() ? expression : object.str() + "->" + expression;
   }
 
+  FailureOr<std::string> helperName(FlatSymbolRefAttr symbol, Operation *site) {
+    Operation *callee = SymbolTable::lookupSymbolIn(package, symbol);
+    auto found = helperNames_.find(callee);
+    if (found == helperNames_.end())
+      return site->emitOpError() << "func.call target is not a packaged helper";
+    return found->second;
+  }
+
 private:
   LogicalResult prepare();
+  LogicalResult emitHelper(func::FuncOp helper, DefinitionFacts &context,
+                           llvm::raw_ostream &out, bool definition);
   LogicalResult emitDefinition(DefinitionFacts &definition,
                                llvm::raw_ostream &out);
   LogicalResult emitRule(DefinitionFacts &definition, RuleFacts &rule,
@@ -378,6 +392,9 @@ private:
   LogicalResult emitMethod(DefinitionFacts &definition, MethodFacts &method,
                            llvm::raw_ostream &out);
   LogicalResult emitDut(DefinitionFacts &root, llvm::raw_ostream &out);
+  LogicalResult emitRecord(ac::StructOp record, llvm::raw_ostream &out,
+                           DenseSet<Operation *> &done);
+  LogicalResult validateClosedInitial(Value value);
   LogicalResult collectTransactionCells(
       DefinitionFacts &owner, Operation *ordered, StringRef object,
       DenseSet<Operation *> &active, SmallVectorImpl<std::string> &cells,
@@ -388,6 +405,8 @@ private:
   ac::HardwareAnalysis analysis;
   SmallVector<DefinitionFacts, 0> definitions_;
   DenseMap<Operation *, unsigned> definitionIndices_;
+  SmallVector<func::FuncOp> helpers_;
+  DenseMap<Operation *, std::string> helperNames_;
   uint64_t observationCount_ = 0;
   uint64_t sourceCheckCount_ = 0;
 
@@ -440,7 +459,9 @@ LogicalResult BodyEmitter::materialize(Operation *op) {
   LogicalResult status = success();
   if (auto read = dyn_cast<gfir::ReadOp>(op))
     status = emitRead(read);
-  else if (op->getNumResults() != 0 || isa<gfir::CallOp>(op))
+  else if (auto branch = dyn_cast<gfir::IfOp>(op))
+    status = emitIf(branch);
+  else if (op->getNumResults() != 0 || isa<gfir::CallOp, func::CallOp>(op))
     status = emitValue(op);
   else
     return op->emitOpError() << "statement cannot be used as a value";
@@ -572,10 +593,10 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
     return emitter.type(op->getResult(index).getType(), op);
   };
   if (auto result = dyn_cast<gfir::ResultOp>(op)) {
-    if (rule || method)
+    if (rule || method || helper)
       return result.emitOpError() << "gfir.result belongs in the module graph";
-    auto *callee = SymbolTable::lookupSymbolIn(definition.op, result.getRuleAttr());
-    auto found = definition.ruleIndices.find(callee);
+    auto callee = findRule(definition.op, result.getRuleAttr());
+    auto found = definition.ruleIndices.find(callee.getOperation());
     if (found == definition.ruleIndices.end())
       return result.emitOpError() << "Rule result references an unknown Rule";
     unsigned ordinal = result.getOrdinal();
@@ -586,8 +607,33 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
            source.function + "_result_" + std::to_string(ordinal));
     return success();
   }
+  if (auto call = dyn_cast<func::CallOp>(op)) {
+    auto name = emitter.helperName(call.getCalleeAttr(), call);
+    if (failed(name))
+      return failure();
+    SmallVector<std::string> arguments;
+    for (Value input : call.getOperands()) {
+      auto expression = value(input);
+      if (failed(expression))
+        return failure();
+      arguments.push_back(*expression);
+    }
+    for (Value output : call.getResults()) {
+      auto outputType = emitter.type(output.getType(), call);
+      if (failed(outputType))
+        return failure();
+      const std::string result = "pyc_v" + std::to_string(next_++);
+      out << "    " << *outputType << ' ' << result << "{};\n";
+      expressions_[output] = result;
+      arguments.push_back(result);
+    }
+    out << "    " << *name << "(";
+    llvm::interleaveComma(arguments, out);
+    out << ");\n";
+    return success();
+  }
   if (auto call = dyn_cast<gfir::CallOp>(op); call && !rule && !method &&
-      !call.getInterfaceAttr()) {
+      !helper && !call.getInterfaceAttr()) {
     auto instance = call.getReceiver().getDefiningOp<gfir::InstanceOp>();
     if (!instance)
       return call.emitOpError() << "module evaluation requires a local instance";
@@ -627,9 +673,9 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
         return failure();
       receiver = *expression + "->";
     }
-    auto *methodSymbol = SymbolTable::lookupSymbolIn(
-        target->op, call.getInterfaceAttr());
-    auto methodIndex = target->methodIndices.find(methodSymbol);
+    gfir::MethodOp methodSymbol =
+        gfir::findMethod(target->op, call.getInterfaceAttr());
+    auto methodIndex = target->methodIndices.find(methodSymbol.getOperation());
     if (methodIndex == target->methodIndices.end())
       return call.emitOpError() << "called method is not defined by the receiver";
     MethodFacts &callee = target->methods[methodIndex->second];
@@ -817,16 +863,258 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
     expressions_[set.getResult()] = name;
     return success();
   }
+  if (auto create = dyn_cast<ac::TableCreateOp>(op)) {
+    auto type = resultType();
+    if (failed(type))
+      return failure();
+    std::string expression = *type + "{";
+    for (auto [index, element] : llvm::enumerate(create.getInputs())) {
+      auto operand = value(element);
+      if (failed(operand))
+        return failure();
+      if (index != 0)
+        expression += ", ";
+      expression += *operand;
+    }
+    define(create.getResult(), *type, expression + "}");
+    return success();
+  }
+  if (auto splat = dyn_cast<ac::TableSplatOp>(op)) {
+    auto type = resultType();
+    auto input = value(splat.getInput());
+    auto shape = emitter.extents(cast<ac::TableType>(splat.getResult().getType()), splat);
+    if (failed(type) || failed(input) || failed(shape))
+      return failure();
+    if (shape->size() != 1)
+      return splat.emitOpError() << "structured flow supports rank-one Tables";
+    const std::string name = "pyc_v" + std::to_string(next_++);
+    out << "    " << *type << ' ' << name << "{};\n    " << name
+        << ".fill(" << *input << ");\n";
+    expressions_[splat.getResult()] = name;
+    return success();
+  }
+  if (auto set = dyn_cast<gfir::TableSetOp>(op)) {
+    auto table = value(set.getTable());
+    auto replacement = value(set.getValue());
+    auto type = resultType();
+    if (failed(table) || failed(replacement) || failed(type))
+      return failure();
+    const std::string name = "pyc_v" + std::to_string(next_++);
+    out << "    " << *type << ' ' << name << " = " << *table << ";\n";
+    std::string destination = name;
+    for (Value index : set.getIndices()) {
+      auto subscript = value(index);
+      if (failed(subscript))
+        return failure();
+      destination += "[(" + *subscript + ").value()]";
+    }
+    out << "    " << destination << " = " << *replacement << ";\n";
+    expressions_[set.getResult()] = name;
+    return success();
+  }
+  if (auto get = dyn_cast<ac::TableGetOp>(op)) {
+    auto table = value(get.getInput());
+    auto index = value(get.getIndex());
+    auto elementType = emitter.type(get.getValue().getType(), get);
+    auto indexBits = emitter.width(get.getIndex().getType(), get);
+    auto shape = emitter.extents(cast<ac::TableType>(get.getInput().getType()), get);
+    if (failed(table) || failed(index) || failed(elementType) ||
+        failed(indexBits) || failed(shape))
+      return failure();
+    if (shape->size() != 1)
+      return get.emitOpError() << "structured flow supports rank-one Tables";
+    const std::string inRange = "pyc_v" + std::to_string(next_++);
+    const std::string extent = std::to_string((*shape)[0]) + "ULL";
+    const std::string comparison =
+        *indexBits <= 64
+            ? "gfsim::ult(gfsim::zext<64>(" + *index + "), pyc_bits<64>(" +
+                  extent + "))"
+            : "gfsim::ult(" + *index + ", gfsim::zext<" +
+                  std::to_string(*indexBits) + ">(pyc_bits<64>(" + extent + ")))";
+    out << "    const pyc_bit " << inRange << " = " << comparison << ";\n";
+    define(get.getValue(), *elementType,
+           inRange + ".toBool() ? (" + *table + ")[(" + *index +
+               ").value()] : " + *elementType + "{}");
+    expressions_[op->getResult(1)] = inRange;
+    return success();
+  }
+  if (auto read = dyn_cast<ac::TableReadOp>(op)) {
+    auto table = value(read.getInput());
+    auto index = value(read.getIndex());
+    auto elementType = emitter.type(read.getValue().getType(), read);
+    if (failed(table) || failed(index) || failed(elementType))
+      return failure();
+    define(read.getValue(), *elementType,
+           "(" + *table + ")[(" + *index + ").value()]");
+    return success();
+  }
+  if (auto map = dyn_cast<ac::TableMapOp>(op))
+    return emitTableMap(map);
   return op->emitOpError() << "operation is not supported by structured flow";
 }
 
+LogicalResult BodyEmitter::emitIf(gfir::IfOp branch) {
+  if (!rule && !method)
+    return branch.emitOpError() << "gfir.if requires an ordered Rule or Method";
+  auto predicate = value(branch.getPredicate());
+  if (failed(predicate))
+    return failure();
+  for (Value result : branch.getResults()) {
+    auto resultType = emitter.type(result.getType(), branch);
+    if (failed(resultType))
+      return failure();
+    const std::string name = "pyc_v" + std::to_string(next_++);
+    out << "    " << *resultType << ' ' << name << "{};\n";
+    expressions_[result] = name;
+  }
+  auto emitArm = [&](Region &region) -> LogicalResult {
+    for (Operation &op : region.front()) {
+      if (auto yield = dyn_cast<gfir::YieldOp>(op)) {
+        for (auto [index, result] : llvm::enumerate(yield.getValues())) {
+          auto expression = value(result);
+          if (failed(expression))
+            return failure();
+          out << "    " << expressions_.lookup(branch.getResult(index)) << " = "
+              << *expression << ";\n";
+        }
+        continue;
+      }
+      if (auto write = dyn_cast<gfir::WriteOp>(op)) {
+        if (failed(emitWrite(write)))
+          return failure();
+        continue;
+      }
+      if (auto effect = dyn_cast<gfir::EffectOp>(op)) {
+        if (failed(emitEffect(effect)))
+          return failure();
+        continue;
+      }
+      if (auto guard = dyn_cast<gfir::GuardOp>(op)) {
+        auto condition = value(guard.getPredicate());
+        if (failed(condition))
+          return failure();
+        out << "    if (!(" << *condition << ").toBool()) return false;\n";
+        continue;
+      }
+      if (op.getNumResults() != 0 ||
+          isa<gfir::CallOp, func::CallOp, gfir::IfOp>(op)) {
+        if (failed(materialize(&op)))
+          return failure();
+        continue;
+      }
+      return op.emitOpError() << "branch statement is not supported by structured flow";
+    }
+    return success();
+  };
+  out << "    if ((" << *predicate << ").toBool()) {\n";
+  if (failed(emitArm(branch.getThenBody())))
+    return failure();
+  out << "    } else {\n";
+  if (failed(emitArm(branch.getElseBody())))
+    return failure();
+  out << "    }\n";
+  return success();
+}
+
+LogicalResult BodyEmitter::emitTableMap(ac::TableMapOp map) {
+  auto shape = emitter.extents(cast<ac::TableType>(map.getResult(0).getType()), map);
+  Block &body = map.getBody().front();
+  auto ordinalWidth = emitter.width(body.getArgument(0).getType(), map);
+  if (failed(shape) || failed(ordinalWidth))
+    return failure();
+  if (shape->size() != 1)
+    return map.emitOpError() << "structured flow supports rank-one Tables";
+
+  SmallVector<std::string> operands;
+  SmallVector<bool> broadcast;
+  for (auto [index, operand] : llvm::enumerate(map->getOperands())) {
+    auto splat = index < map.getTables().size()
+                     ? operand.getDefiningOp<ac::TableSplatOp>()
+                     : ac::TableSplatOp();
+    const bool scalarBroadcast =
+        splat && operand.hasOneUse() &&
+        !isa<ac::TableType>(splat.getInput().getType());
+    if (scalarBroadcast)
+      operand = splat.getInput();
+    auto expression = value(operand);
+    if (failed(expression))
+      return failure();
+    if (scalarBroadcast) {
+      auto scalarType = emitter.type(operand.getType(), map);
+      if (failed(scalarType))
+        return failure();
+      const std::string name = "pyc_v" + std::to_string(next_++);
+      out << "    [[maybe_unused]] const " << *scalarType << ' ' << name << " = "
+          << *expression << ";\n";
+      *expression = name;
+    }
+    operands.push_back(*expression);
+    broadcast.push_back(scalarBroadcast);
+  }
+  for (Value result : map.getResults()) {
+    auto resultType = emitter.type(result.getType(), map);
+    if (failed(resultType))
+      return failure();
+    const std::string name = "pyc_v" + std::to_string(next_++);
+    out << "    " << *resultType << ' ' << name << "{};\n";
+    expressions_[result] = name;
+  }
+
+  const std::string ordinal = "pyc_v" + std::to_string(next_++);
+  const std::string index = "pyc_v" + std::to_string(next_++);
+  out << "    std::uint64_t " << ordinal << " = 0;\n"
+      << "    for (std::size_t " << index << " = 0; " << index << " < "
+      << (*shape)[0] << "ULL; ++" << index << ") {\n";
+  expressions_[body.getArgument(0)] =
+      "pyc_bits<" + std::to_string(*ordinalWidth) + ">(" + ordinal + ")";
+  for (auto [argumentIndex, argument] :
+       llvm::enumerate(body.getArguments().drop_front())) {
+    expressions_[argument] =
+        argumentIndex < map.getTables().size() && !broadcast[argumentIndex]
+            ? "(" + operands[argumentIndex] + ")[" + index + "]"
+            : operands[argumentIndex];
+  }
+  auto yield = dyn_cast<ac::YieldOp>(body.getTerminator());
+  if (!yield)
+    return map.emitOpError() << "Table map body requires ac.yield";
+  for (auto [result, element] : llvm::zip(map.getResults(), yield.getValues())) {
+    auto expression = value(element);
+    if (failed(expression))
+      return failure();
+    out << "    " << expressions_.lookup(result) << "[" << index << "] = "
+        << *expression << ";\n";
+  }
+  out << "      ++" << ordinal << ";\n    }\n";
+  return success();
+}
+
 LogicalResult BodyEmitter::emit() {
+  if (helper) {
+    for (Operation &op : helper.getBody().front()) {
+      if (auto returned = dyn_cast<func::ReturnOp>(op)) {
+        for (auto [index, result] : llvm::enumerate(returned.getOperands())) {
+          auto expression = value(result);
+          if (failed(expression))
+            return failure();
+          out << "    pyc_output_" << index << " = " << *expression << ";\n";
+        }
+        continue;
+      }
+      if (op.getNumResults() != 0 || isa<func::CallOp>(op)) {
+        if (failed(materialize(&op)))
+          return failure();
+        continue;
+      }
+      return op.emitOpError() << "helper operation is not supported by structured flow";
+    }
+    return success();
+  }
   if (!rule && !method) {
     for (Operation &op : definition.op.getBody().front()) {
       if (isa<gfir::VarOp, gfir::RuleOp, gfir::MethodOp, gfir::InstanceOp,
               gfir::YieldOp>(op))
         continue;
-      if (op.getNumResults() != 0 || isa<gfir::CallOp>(op)) {
+      if (op.getNumResults() != 0 || isa<gfir::CallOp, func::CallOp>(op)) {
         if (failed(materialize(&op)))
           return failure();
         continue;
@@ -867,7 +1155,8 @@ LogicalResult BodyEmitter::emit() {
       out << "    if (!(" << *predicate << ").toBool()) return false;\n";
       continue;
     }
-    if (op.getNumResults() != 0 || isa<gfir::CallOp>(op)) {
+    if (op.getNumResults() != 0 ||
+        isa<gfir::CallOp, func::CallOp, gfir::IfOp>(op)) {
       if (failed(materialize(&op)))
         return failure();
       continue;
@@ -878,6 +1167,15 @@ LogicalResult BodyEmitter::emit() {
 }
 
 LogicalResult StructuredEmitter::prepare() {
+  for (func::FuncOp helper : package.getOps<func::FuncOp>()) {
+    if (helper.isExternal())
+      return helper.emitOpError() << "structured helpers require a body";
+    auto name = qualifiedHardwareSymbol(helper.getSymName(), "_", helper);
+    if (failed(name))
+      return failure();
+    helperNames_[helper] = "pyc_structured_helper_" + *name;
+    helpers_.push_back(helper);
+  }
   for (gfir::ModuleOp module : program.definitions) {
     DefinitionFacts facts;
     facts.op = module;
@@ -960,56 +1258,48 @@ LogicalResult StructuredEmitter::prepare() {
   for (DefinitionFacts &definition : definitions_) {
     for (RuleFacts &rule : definition.rules) {
       uint64_t localObservationBase = 0;
-      DenseMap<Value, Value> captures;
-      for (auto [argument, capture] :
-           llvm::zip(rule.op.getBody().front().getArguments(),
-                     rule.op.getCaptures()))
-        captures[argument] = capture;
       for (Value capture : rule.op.getCaptures()) {
         if (isa<ac::StateType, ac::ModuleRefType, ac::QueueType,
                 ac::PrimitiveType>(capture.getType()) ||
-            definition.inputExpressions.contains(capture) ||
-            isa_and_nonnull<ac::BitsConstantOp, ac::BitsConstant4Op>(
-                capture.getDefiningOp()))
+            definition.inputExpressions.contains(capture))
           continue;
-        // Rule result members are committed by the declaration-order scheduler
-        // only after all Rules run. Until a dependency order exists, do not let
-        // another Rule capture a computed result and observe a stale member.
-        return rule.op.emitOpError()
-               << "Rule captures currently require inputs/literals; cross-Rule result scheduling is not implemented";
+        Operation *producer = capture.getDefiningOp();
+        if (!producer || producer->getParentOp() != definition.op)
+          return rule.op.emitOpError()
+                 << "Rule value captures must come from the owning Module graph";
+        if (isa<gfir::ResultOp>(producer))
+          return rule.op.emitOpError()
+                 << "cross-Rule result scheduling is not implemented";
       }
-      for (Operation &op : rule.op.getBody().front()) {
-        if (auto write = dyn_cast<gfir::WriteOp>(op)) {
-          auto cell = resolveState(definition, write.getState(), captures);
-          if (failed(cell))
-            return failure();
-          if (!llvm::is_contained((*cell)->writers, rule.op))
-            (*cell)->writers.push_back(rule.op);
-          if (!llvm::is_contained(rule.touched, *cell))
-            rule.touched.push_back(*cell);
-        } else if (auto effect = dyn_cast<gfir::EffectOp>(op)) {
-          if (effect.getKind() == "assert") {
-            ++sourceCheckCount_;
-            continue;
-          }
-          if (!effect->getAttrOfType<DictionaryAttr>("observation_id") ||
-              !effect.getSpecAttr())
-            return effect.emitOpError()
-                   << "observation requires observation_id and spec";
-          for (Value observed : effect.getValues()) {
-            auto observedWidth = width(observed.getType(), effect);
-            if (failed(observedWidth))
-              return failure();
-            if (*observedWidth > 64)
-              return effect.emitOpError()
-                     << "flow observations carry at most 64 bits";
-          }
-          rule.observationOffsets.push_back(localObservationBase);
-          rule.observations.push_back(effect);
-          localObservationBase += std::max<size_t>(1, effect.getValues().size());
-          observationCount_ += std::max<size_t>(1, effect.getValues().size());
+      WalkResult effects = rule.op.walk([&](gfir::EffectOp effect) -> WalkResult {
+        if (effect.getKind() == "assert") {
+          ++sourceCheckCount_;
+          return WalkResult::advance();
         }
-      }
+        if (!effect->getAttrOfType<DictionaryAttr>("observation_id") ||
+            !effect.getSpecAttr()) {
+          effect.emitOpError()
+              << "observation requires observation_id and spec";
+          return WalkResult::interrupt();
+        }
+        for (Value observed : effect.getValues()) {
+          auto observedWidth = width(observed.getType(), effect);
+          if (failed(observedWidth))
+            return WalkResult::interrupt();
+          if (*observedWidth > 64) {
+            effect.emitOpError()
+                << "flow observations carry at most 64 bits";
+            return WalkResult::interrupt();
+          }
+        }
+        rule.observationOffsets.push_back(localObservationBase);
+        rule.observations.push_back(effect);
+        localObservationBase += std::max<size_t>(1, effect.getValues().size());
+        observationCount_ += std::max<size_t>(1, effect.getValues().size());
+        return WalkResult::advance();
+      });
+      if (effects.wasInterrupted())
+        return failure();
     }
     for (MethodFacts &method : definition.methods) {
       DenseMap<Value, Value> captures;
@@ -1103,50 +1393,64 @@ LogicalResult StructuredEmitter::collectTransactionCells(
       cells.push_back(std::move(cell));
     return success();
   };
-  for (Operation &op : *body) {
-    if (auto read = dyn_cast<gfir::ReadOp>(op)) {
-      if (failed(addState(read.getState())))
+  std::function<LogicalResult(Block &)> visitBlock = [&](Block &block) {
+    for (Operation &op : block) {
+      if (auto read = dyn_cast<gfir::ReadOp>(op)) {
+        if (failed(addState(read.getState())))
+          return failure();
+        continue;
+      }
+      if (auto write = dyn_cast<gfir::WriteOp>(op)) {
+        if (failed(addState(write.getState())))
+          return failure();
+        auto state = resolveState(owner, write.getState(), captures);
+        if (failed(state))
+          return failure();
+        if (!llvm::is_contained(writes, *state))
+          writes.push_back(*state);
+        continue;
+      }
+      if (auto branch = dyn_cast<gfir::IfOp>(op)) {
+        if (failed(visitBlock(branch.getThenBody().front())) ||
+            failed(visitBlock(branch.getElseBody().front())))
+          return failure();
+        continue;
+      }
+      auto call = dyn_cast<gfir::CallOp>(op);
+      if (!call)
+        continue;
+      if (!call.getInterfaceAttr()) {
+        call.emitOpError() << "module evaluation is invalid in a transaction";
         return failure();
-      continue;
+      }
+      DefinitionFacts *target = &owner;
+      std::string receiver = object.str();
+      if (!call.getSelfAttr()) {
+        auto resolved = definitionForRef(call.getReceiver().getType(), call);
+        if (failed(resolved))
+          return failure();
+        target = *resolved;
+        auto expression = receiverExpression(
+            owner, call.getReceiver(), captures, object);
+        if (failed(expression))
+          return failure();
+        receiver = *expression;
+      }
+      gfir::MethodOp symbol =
+          gfir::findMethod(target->op, call.getInterfaceAttr());
+      auto found = target->methodIndices.find(symbol.getOperation());
+      if (found == target->methodIndices.end()) {
+        call.emitOpError() << "called method is not defined by the receiver";
+        return failure();
+      }
+      if (failed(collectTransactionCells(
+              *target, target->methods[found->second].op, receiver, active, cells,
+              writes)))
+        return failure();
     }
-    if (auto write = dyn_cast<gfir::WriteOp>(op)) {
-      if (failed(addState(write.getState())))
-        return failure();
-      auto state = resolveState(owner, write.getState(), captures);
-      if (failed(state))
-        return failure();
-      if (!llvm::is_contained(writes, *state))
-        writes.push_back(*state);
-      continue;
-    }
-    auto call = dyn_cast<gfir::CallOp>(op);
-    if (!call)
-      continue;
-    if (!call.getInterfaceAttr())
-      return call.emitOpError() << "module evaluation is invalid in a transaction";
-    DefinitionFacts *target = &owner;
-    std::string receiver = object.str();
-    if (!call.getSelfAttr()) {
-      auto resolved = definitionForRef(call.getReceiver().getType(), call);
-      if (failed(resolved))
-        return failure();
-      target = *resolved;
-      auto expression = receiverExpression(
-          owner, call.getReceiver(), captures, object);
-      if (failed(expression))
-        return failure();
-      receiver = *expression;
-    }
-    auto *symbol = SymbolTable::lookupSymbolIn(target->op, call.getInterfaceAttr());
-    auto found = target->methodIndices.find(symbol);
-    if (found == target->methodIndices.end())
-      return call.emitOpError() << "called method is not defined by the receiver";
-    if (failed(collectTransactionCells(
-            *target, target->methods[found->second].op, receiver, active, cells,
-            writes)))
-      return failure();
-  }
-  return success();
+    return success();
+  };
+  return visitBlock(*body);
 }
 
 LogicalResult StructuredEmitter::emitRule(DefinitionFacts &definition,
@@ -1364,8 +1668,11 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
     out << "    " << child.member << "->Xfer();\n";
   out << "    pyc_commit_events();\n  }\n"
       << "  void Reset() override {\n    pyc_begin_round();\n";
+  BodyEmitter initialValues(*this, definition, out);
   for (StateFacts &state : definition.states) {
-    auto initialValue = initial(state);
+    if (failed(validateClosedInitial(state.op.getInitial())))
+      return failure();
+    auto initialValue = initialValues.value(state.op.getInitial());
     if (failed(initialValue))
       return failure();
     out << "    " << state.member << ".q = " << *initialValue << ";\n    "
@@ -1454,6 +1761,115 @@ FailureOr<std::string> StructuredEmitter::observationMetadata() {
   return text;
 }
 
+LogicalResult StructuredEmitter::emitHelper(func::FuncOp helper,
+                                            DefinitionFacts &context,
+                                            llvm::raw_ostream &out,
+                                            bool definition) {
+  out << "void " << helperNames_.lookup(helper) << "(";
+  bool first = true;
+  for (auto [index, input] :
+       llvm::enumerate(helper.getFunctionType().getInputs())) {
+    auto inputType = type(input, helper);
+    if (failed(inputType))
+      return failure();
+    if (!first)
+      out << ", ";
+    first = false;
+    out << "const " << *inputType << " &pyc_argument_" << index;
+  }
+  for (auto [index, result] :
+       llvm::enumerate(helper.getFunctionType().getResults())) {
+    auto resultType = type(result, helper);
+    if (failed(resultType))
+      return failure();
+    if (!first)
+      out << ", ";
+    first = false;
+    out << *resultType << " &pyc_output_" << index;
+  }
+  if (!definition) {
+    out << ");\n";
+    return success();
+  }
+  out << ") {\n";
+  for (unsigned index = 0; index < helper.getFunctionType().getNumResults(); ++index)
+    out << "  pyc_output_" << index << " = {};\n";
+  BodyEmitter body(*this, context, helper, out);
+  if (failed(body.emit()))
+    return failure();
+  out << "  return;\n}\n";
+  return success();
+}
+
+LogicalResult StructuredEmitter::validateClosedInitial(Value value) {
+  Operation *op = value.getDefiningOp();
+  if (!op)
+    return emitError(value.getLoc()) << "state initializer has no definition";
+  if (isa<ac::BitsConstantOp, ac::BitsConstant4Op>(op))
+    return success();
+  if (auto create = dyn_cast<ac::StructCreateOp>(op)) {
+    for (Value field : create.getValues())
+      if (failed(validateClosedInitial(field)))
+        return failure();
+    return success();
+  }
+  if (auto create = dyn_cast<ac::TableCreateOp>(op)) {
+    for (Value element : create.getInputs())
+      if (failed(validateClosedInitial(element)))
+        return failure();
+    return success();
+  }
+  if (auto splat = dyn_cast<ac::TableSplatOp>(op))
+    return validateClosedInitial(splat.getInput());
+  return op->emitOpError()
+         << "structured flow requires a closed scalar/aggregate state initializer";
+}
+
+LogicalResult StructuredEmitter::emitRecord(ac::StructOp record,
+                                            llvm::raw_ostream &out,
+                                            DenseSet<Operation *> &done) {
+  if (done.contains(record))
+    return success();
+  for (Attribute raw : record.getFields()) {
+    auto field = cast<DictionaryAttr>(raw);
+    auto nested = dyn_cast<ac::StructType>(field.getAs<TypeAttr>("type").getValue());
+    if (!nested)
+      continue;
+    auto declaration = analysis.lookupStruct(nested);
+    if (!declaration || failed(emitRecord(declaration, out, done)))
+      return record.emitOpError() << "nested Struct declaration is unresolved";
+  }
+  done.insert(record);
+  auto name = qualified(record.getSymName(), record);
+  if (failed(name))
+    return failure();
+  SmallVector<StringRef> parts;
+  StringRef(*name).split(parts, "::");
+  for (StringRef part : ArrayRef<StringRef>(parts).drop_back())
+    out << "namespace " << part << " {\n";
+  out << "struct " << parts.back() << " {\n";
+  SmallVector<std::string> members;
+  for (Attribute raw : record.getFields()) {
+    auto field = cast<DictionaryAttr>(raw);
+    auto fieldType = type(field.getAs<TypeAttr>("type").getValue(), record);
+    auto member = legal(field.getAs<StringAttr>("name").getValue(), record);
+    if (failed(fieldType) || failed(member))
+      return failure();
+    out << "  " << *fieldType << ' ' << *member << "{};\n";
+    members.push_back(*member);
+  }
+  out << "  bool operator==(const struct " << parts.back()
+      << " &) const = default;\n};\n"
+      << "template <class Visitor>\nvoid pyc_for_each_bits(" << parts.back()
+      << " &value, Visitor &visit) {\n  using ::pyc_for_each_bits;\n";
+  for (const std::string &member : members)
+    out << "  pyc_for_each_bits(value." << member << ", visit);\n";
+  out << "}\n";
+  for (size_t index = 1; index < parts.size(); ++index)
+    out << "} // namespace\n";
+  return success();
+}
+
 LogicalResult StructuredEmitter::emitDut(DefinitionFacts &root,
                                          llvm::raw_ostream &out) {
   auto policy = program.root.getExecutionPolicyAttr();
@@ -1513,6 +1929,20 @@ FailureOr<FinalCppSourceParts> StructuredEmitter::run() {
       "\ntemplate <class T> struct pyc_cell {\n"
       "  T q{};\n  T cand{};\n  bool open = false;\n"
       "  T pending{};\n  bool pendingOpen = false;\n};\n";
+  {
+    llvm::raw_string_ostream out(parts.supportHeader);
+    DenseSet<Operation *> records;
+    for (ac::StructOp record : package.getOps<ac::StructOp>())
+      if (failed(emitRecord(record, out, records)))
+        return failure();
+    for (func::FuncOp helper : helpers_)
+      if (failed(emitHelper(helper, root, out, false)))
+        return failure();
+    for (func::FuncOp helper : helpers_)
+      if (failed(emitHelper(helper, root, out, true)))
+        return failure();
+    out.flush();
+  }
 
   llvm::DenseSet<DictionaryAttr> owners;
   for (DefinitionFacts &definition : definitions_) {
