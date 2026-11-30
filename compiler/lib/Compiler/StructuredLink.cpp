@@ -1,6 +1,7 @@
 #include "StructuredLink.h"
 
 #include "Dialect/ACIR/ACIRSourceContracts.h"
+#include "StructuredSource.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "pycircuit/Dialect/SAC/SACOps.h"
@@ -83,7 +84,7 @@ LogicalResult verifyEnvelope(ModuleOp unit, StringRef kind) {
       allowed |= isa<ac::ConstantOp, func::FuncOp, sac::ModuleOp,
                      sac::ModuleImportOp>(op);
     else
-      allowed |= isa<sac::ModuleImportOp>(op);
+      allowed |= isa<sac::ModuleImportOp, func::FuncOp>(op);
     if (!allowed)
       return op.emitOpError() << "operation is not allowed in a SAC " << kind;
   }
@@ -382,7 +383,7 @@ private:
       auto owner = unit.body->getAttrOfType<DictionaryAttr>("ac.source_owner");
       if (!owners.insert(owner).second)
         return unit.body.emitOpError("duplicate SAC source owner in link input");
-      auto expected = extractInterface(unit.body);
+      auto expected = extractStructuredSourceInterface(unit.body);
       if (failed(expected))
         return failure();
       if (!OperationEquivalence::isEquivalentTo(
@@ -417,67 +418,6 @@ private:
       }
     }
     return success();
-  }
-
-  FailureOr<OwningOpRef<ModuleOp>> extractInterface(ModuleOp body) {
-    OwningOpRef<ModuleOp> expected(ModuleOp::create(body.getLoc()));
-    (*expected)->setAttrs(body->getAttrs());
-    (*expected)->setAttr("sac.unit_kind", builder.getStringAttr("interface"));
-    SmallVector<Operation *> imports;
-    StringSet<> exported;
-    if (auto exports = body->getAttrOfType<ArrayAttr>("sac.exports")) {
-      for (Attribute raw : exports) {
-        auto entry = dyn_cast<DictionaryAttr>(raw);
-        auto name = entry ? entry.getAs<StringAttr>("name") : StringAttr();
-        auto target = entry ? entry.getAs<FlatSymbolRefAttr>("target")
-                            : FlatSymbolRefAttr();
-        if (!name || !target || !exported.insert(name.getValue()).second)
-          return body.emitOpError("sac.exports requires unique name/target entries");
-      }
-    }
-    for (auto module : body.getOps<sac::ModuleOp>()) {
-      bool clocked = llvm::any_of(module.getBody().front(), [](Operation &op) {
-        return isa<sac::RuleOp, sac::MethodOp, sac::StateOp, sac::QueueOp,
-                   sac::MemoryOp>(op);
-      });
-      SmallVector<Attribute> methods;
-      for (auto method : module.getBody().front().getOps<sac::MethodOp>()) {
-        auto type = method.getFunctionType();
-        ArrayAttr names = method->getAttrOfType<ArrayAttr>("argument_names");
-        if (!names) {
-          if (type.getNumInputs() != 0)
-            return method.emitOpError(
-                "explicit method arguments require argument_names for SAC interface extraction");
-          names = builder.getArrayAttr({});
-        }
-        if (names.size() != type.getNumInputs())
-          return method.emitOpError("method argument_names do not match its signature");
-        methods.push_back(builder.getDictionaryAttr(
-            {builder.getNamedAttr("name", method.getSymNameAttr()),
-             builder.getNamedAttr("type", TypeAttr::get(type)),
-             builder.getNamedAttr("argument_names", names),
-             builder.getNamedAttr("guard", builder.getBoolAttr(
-                                               !method.getGuard().empty()))}));
-      }
-      OperationState state(module.getLoc(), sac::ModuleImportOp::getOperationName());
-      state.addAttribute("sym_name", module.getSymNameAttr());
-      state.addAttribute("function_type", TypeAttr::get(module.getFunctionType()));
-      state.addAttribute("input_names", module.getInputNamesAttr());
-      state.addAttribute("output_names", module.getOutputNamesAttr());
-      state.addAttribute("kind", builder.getStringAttr(clocked ? "clocked" : "pure"));
-      state.addAttribute("methods", builder.getArrayAttr(methods));
-      Operation *declaration = Operation::create(state);
-      imports.push_back(declaration);
-    }
-
-    // Match the producer's interface rule exactly: nominal declarations are
-    // retained as a unit, including types used only by internal state/bodies.
-    for (Operation &op : body.getBody()->getOperations())
-      if (isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp>(op))
-        (*expected).getBody()->push_back(op.clone());
-    for (Operation *op : imports)
-      (*expected).getBody()->push_back(op);
-    return std::move(expected);
   }
 
   void request(Operation *definition) {
@@ -569,8 +509,7 @@ private:
             calleeModule = dyn_cast_or_null<sac::ModuleOp>(
                 modules_.lookup(reference.getModule().getValue()));
         if (!calleeModule) return;
-        auto callee = dyn_cast_or_null<sac::MethodOp>(
-            SymbolTable::lookupSymbolIn(calleeModule, interface.getValue()));
+        auto callee = sac::findMethod(calleeModule, interface);
         if (callee) calls[callable].push_back(callee);
       });
     }
