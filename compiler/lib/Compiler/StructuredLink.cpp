@@ -1,6 +1,7 @@
 #include "StructuredLink.h"
 
 #include "Dialect/ACIR/ACIRSourceContracts.h"
+#include "SourceHeaderHelpers.h"
 #include "StructuredSource.h"
 #include "pycircuit/Dialect/ACIR/ACIROps.h"
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
@@ -63,6 +64,11 @@ bool forbiddenSacOperation(Operation &op) {
       .Default(name.starts_with("ac.value.") ||
                name.starts_with("ac.math.") ||
                name.starts_with("ac.source."));
+}
+
+bool isImportSnapshot(Operation *op) {
+  auto role = op->getAttrOfType<StringAttr>("ac.declaration_role");
+  return role && role.getValue() == "import_snapshot";
 }
 
 LogicalResult verifyEnvelope(ModuleOp unit, StringRef kind) {
@@ -334,12 +340,12 @@ public:
       : units(units), emitError(emitError),
         context(units.front().body->getContext()), builder(context) {}
 
-  LogicalResult verifyOnly() { return admit(); }
+  LogicalResult verifyOnly() { return admit(/*requireOwningDefinitions=*/false); }
 
   FailureOr<OwningOpRef<ModuleOp>> run(StringRef top, StringRef resetSemantics) {
     if (resetSemantics != "strict" && resetSemantics != "if_one")
       return emitError() << "reset semantics must be strict or if_one";
-    if (failed(admit()))
+    if (failed(admit(/*requireOwningDefinitions=*/true)))
       return failure();
 
     StringRef rootName = top;
@@ -371,7 +377,7 @@ public:
   }
 
 private:
-  LogicalResult admit() {
+  LogicalResult admit(bool requireOwningDefinitions) {
     DenseSet<Attribute> owners;
     for (StructuredLinkUnit unit : units) {
       if (!unit.body || !unit.header)
@@ -400,23 +406,48 @@ private:
           if (!modules_.try_emplace(module.getSymName(), module).second)
             return module.emitOpError("duplicate module definition in link input");
         } else if (auto function = dyn_cast<func::FuncOp>(op)) {
-          if (!functions_.try_emplace(function.getSymName(), function).second)
-            return function.emitOpError("duplicate helper definition in link input");
+          // Only the owning unit publishes a helper definition. A consumer
+          // keeps an external import snapshot; those are resolved against the
+          // definitions once every unit has been admitted.
+          if (isImportSnapshot(&op))
+            helperSnapshots_.push_back(function);
+          else if (!functions_.try_emplace(function.getSymName(), function)
+                       .second)
+            return function.emitOpError(
+                "duplicate helper definition in link input");
         } else if (isa<ac::StructOp, ac::EnumOp, ac::TypeAliasOp>(op)) {
           auto found = declarations_.find(name.getValue());
           if (found != declarations_.end()) {
+            // A consumer retains an imported copy of a nominal declaration.
+            // It must be the same declaration, modulo its import role.
             if (!OperationEquivalence::isEquivalentTo(
-                    found->second, &op, OperationEquivalence::IgnoreLocations))
+                    found->second, &op, OperationEquivalence::IgnoreLocations) &&
+                !detail::sameDeclaration(found->second, &op))
               return op.emitOpError("conflicting nominal type declaration");
-          } else {
-            declarations_.try_emplace(name.getValue(), &op);
           }
+          // Prefer the owning unit's definition over an imported copy, so
+          // the package credits the unit that publishes the declaration.
+          if (found == declarations_.end() || !isImportSnapshot(&op))
+            declarations_[name.getValue()] = &op;
         } else if (auto constant = dyn_cast<ac::ConstantOp>(op)) {
           constantSymbols_.insert(
               FlatSymbolRefAttr::get(context, constant.getSymName()));
         }
       }
     }
+    // Every import snapshot must resolve to the owning definition of the
+    // explicitly supplied units and equal it. A single published unit is
+    // checked on its own, without the units it imports.
+    if (requireOwningDefinitions)
+      for (func::FuncOp snapshot : helperSnapshots_) {
+        auto found = functions_.find(snapshot.getSymName());
+        if (found == functions_.end())
+          return snapshot.emitOpError(
+              "import snapshot has no owning helper definition in link input");
+        if (!detail::sameDeclaration(found->second, snapshot.getOperation()))
+          return snapshot.emitOpError(
+              "import snapshot differs from its owning helper definition");
+      }
     return success();
   }
 
@@ -781,6 +812,7 @@ private:
   Builder builder;
   llvm::StringMap<Operation *> modules_;
   llvm::StringMap<Operation *> functions_;
+  SmallVector<func::FuncOp> helperSnapshots_;
   llvm::StringMap<Operation *> declarations_;
   DenseMap<Operation *, DictionaryAttr> operationOwners_;
   DenseSet<Attribute> constantSymbols_;
