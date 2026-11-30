@@ -2238,9 +2238,14 @@ LogicalResult Importer::scanImports() {
       auto provider = headers.ownerForModule(module.getValue());
       Operation *declaration =
           symbol ? headers.lookupDeclaration(symbol) : nullptr;
+      // A SAC interface publishes its module as `sac.module.import`.
+      bool structuredModule =
+          declaration &&
+          declaration->getName().getStringRef() == "sac.module.import";
       if (!symbol || !provider ||
-          !isa_and_nonnull<ac::ModuleImportOp, ac::StructOp, ac::EnumOp, ac::ConstantOp, func::FuncOp>(
-              declaration))
+          (!structuredModule &&
+           !isa_and_nonnull<ac::ModuleImportOp, ac::StructOp, ac::EnumOp,
+                            ac::ConstantOp, func::FuncOp>(declaration)))
         return error() << "imported declaration '" << module.getValue() << "."
                        << remote << "' is absent from explicit headers";
       if (auto constant = dyn_cast<ac::ConstantOp>(declaration))
@@ -2456,7 +2461,9 @@ LogicalResult Importer::stageImports() {
       // constant snapshots stay available to local analysis, but copying a
       // helper definition would create a second definition authority.
       if (structuredSource &&
-          isa<ac::ModuleImportOp>(entry.second.declaration))
+          (entry.second.declaration->getName().getStringRef() ==
+               "sac.module.import" ||
+           isa<ac::ModuleImportOp>(entry.second.declaration)))
         continue;
       retain(entry.second.declaration);
     }

@@ -61,6 +61,21 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
            sourceMethods[decl.node.string("name")].contains(name);
   };
 
+  // Structured operations are typed exactly. A Bits value that differs from
+  // the declared type only by provenance is retyped with an identity, in the
+  // block that the caller is emitting into.
+  auto exactType = [&](Value value, Type type, const AstNode &node,
+                       OpBuilder &builder) -> FailureOr<Value> {
+    if (value.getType() == type)
+      return value;
+    if (isa<ac::BitsType>(value.getType()) && isa<ac::BitsType>(type) &&
+        ac::areEquivalentHardwareTypes(value.getType(), type))
+      return boundaryBitsIdentity(value, type, node, builder, decl.symbol);
+    return error() << "structured module value changes the hardware type: "
+                      "expected "
+                   << type << ", got " << value.getType();
+  };
+
   // State declarations are graph children.  Rule bodies capture their handles,
   // not clock/reset pins or a compiler-generated DFF/DFFE instance.
   for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
@@ -116,12 +131,17 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         }
       }
     }
+    // A helper call or another expression may carry a different Bits
+    // provenance than the declared state type.
+    auto exactInitial = exactType(stateInitial, *type, initializer, at);
+    if (failed(exactInitial))
+      return failure();
     Operation *state = createOp(
         at, statement.location(b.getContext(), source.path), "sac.state",
-        {stateInitial}, {ac::StateType::get(b.getContext(), *type)},
+        {*exactInitial}, {ac::StateType::get(b.getContext(), *type)},
         {at.getNamedAttr("sym_name", at.getStringAttr(name)),
          at.getNamedAttr("source_kind", at.getStringAttr("nominal"))});
-    states[name] = {name.str(), *type, stateInitial, state, statement};
+    states[name] = {name.str(), *type, *exactInitial, state, statement};
     stateHandles[name] = state->getResult(0);
   }
 
@@ -147,6 +167,173 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     return values;
   };
 
+  auto &rules = sourceRules[decl.node.string("name")];
+
+  // A child Module call is one sac.instance per call, named after the callee,
+  // and one sac.call that evaluates it where its results are used. The callee
+  // is a local Module or an imported sac.module.import of the registry; the
+  // link stage resolves the symbol against the supplied closure.
+  llvm::StringSet<> declaredNames;
+  for (const auto &entry : states)
+    declaredNames.insert(entry.first());
+  auto structuredModuleCall = [&](const AstNode &call,
+                                  llvm::StringMap<Value> &values)
+      -> FailureOr<SmallVector<Value>> {
+    AstNode function = call.child("func");
+    auto binding = lookupBinding(function);
+    if (!binding || binding->category != BindingCategory::Module)
+      return error() << "structured module call requires a Module";
+    FunctionType signature;
+    SmallVector<StringRef> formals;
+    bool parameters = false;
+    if (auto found = local.find(function.string("id"));
+        found != local.end()) {
+      const ModuleDecl &provider = modules[found->second];
+      signature = provider.type;
+      parameters = !provider.parameters.empty();
+      for (const Port &input : provider.inputs)
+        formals.push_back(input.name);
+    } else if (binding->declaration) {
+      if (auto type = binding->declaration->getAttrOfType<TypeAttr>(
+              "function_type"))
+        signature = dyn_cast<FunctionType>(type.getValue());
+      if (auto inputs =
+              binding->declaration->getAttrOfType<ArrayAttr>("input_names"))
+        for (Attribute raw : inputs)
+          formals.push_back(cast<StringAttr>(raw).getValue());
+      if (auto declared =
+              binding->declaration->getAttrOfType<ArrayAttr>("parameters"))
+        parameters = !declared.empty();
+    }
+    if (!signature || signature.getNumInputs() != formals.size())
+      return error() << "structured module call requires the callee signature";
+    if (parameters)
+      return error() << "structured v1 does not admit integer module parameters";
+    auto actuals = normalizeCallArguments(
+        call, formals, error,
+        "module call arguments differ from the callee declaration");
+    if (failed(actuals))
+      return failure();
+    SmallVector<Value> inputs;
+    for (auto [index, node] : llvm::enumerate(*actuals)) {
+      auto value = expression(node, at, decl.symbol, values, instances,
+                              signature.getInput(index));
+      if (failed(value))
+        return failure();
+      auto converted = exactType(*value, signature.getInput(index), node, at);
+      if (failed(converted))
+        return failure();
+      inputs.push_back(*converted);
+    }
+    StringRef calleeName =
+        function.kind() == "Name" ? function.string("id") : binding->remote;
+    std::string name = calleeName.str();
+    for (unsigned suffix = 1; declaredNames.contains(name); ++suffix)
+      name = (Twine(calleeName) + "__" + Twine(suffix)).str();
+    declaredNames.insert(name);
+    Location location = call.location(b.getContext(), source.path);
+    Type handleType = ac::ModuleRefType::get(b.getContext(), binding->symbol);
+    Operation *instance = createOp(
+        at, location, "sac.instance", {}, {handleType},
+        {at.getNamedAttr("sym_name", at.getStringAttr(name)),
+         at.getNamedAttr("callee", binding->symbol)});
+    SmallVector<Type> callInputs{handleType};
+    llvm::append_range(callInputs, signature.getInputs());
+    SmallVector<Value> operands{instance->getResult(0)};
+    llvm::append_range(operands, inputs);
+    Operation *evaluation = createOp(
+        at, location, "sac.call", operands, signature.getResults(),
+        {at.getNamedAttr(
+             "function_type",
+             TypeAttr::get(FunctionType::get(b.getContext(), callInputs,
+                                             signature.getResults()))),
+         at.getNamedAttr("operandSegmentSizes",
+                         b.getDenseI32ArrayAttr(
+                             {1, static_cast<int32_t>(inputs.size())}))});
+    return llvm::map_to_vector(evaluation->getResults(),
+                               [](Value value) { return value; });
+  };
+
+  // The source reads a Rule name as that Rule's value for this cycle. Each
+  // declared Rule result is one sac.result in the module graph.
+  auto ruleResults = [&](const AstNode &element) -> bool {
+    return element.kind() == "Name" && rules.contains(element.string("id"));
+  };
+  auto lowerRuleResults = [&](const AstNode &element)
+      -> FailureOr<SmallVector<Value>> {
+    auto found = rules.find(element.string("id"));
+    SmallVector<Value> results;
+    for (auto [ordinal, type] : llvm::enumerate(found->second.results)) {
+      Operation *read = createOp(
+          at, element.location(b.getContext(), source.path), "sac.result", {},
+          {type},
+          {at.getNamedAttr("rule", FlatSymbolRefAttr::get(
+                                        b.getContext(), found->first())),
+           at.getNamedAttr("ordinal", b.getI64IntegerAttr(ordinal))});
+      results.push_back(read->getResult(0));
+    }
+    return results;
+  };
+  auto lowerStructuredReturn = [&](AstNode node, llvm::StringMap<Value> &values)
+      -> FailureOr<SmallVector<Value>> {
+    SmallVector<Value> outputs;
+    if (decl.returnShape == ReturnShape::None) {
+      if (node && !(node.kind() == "Constant" &&
+                    isa<UnitAttr>(node.get("value"))))
+        return error() << "None Module cannot return an ordinary value";
+      return outputs;
+    }
+    if (ruleResults(node)) {
+      auto results = lowerRuleResults(node);
+      if (failed(results))
+        return failure();
+      if (results->size() != decl.outputs.size())
+        return error() << "Rule result arity differs from Module output signature";
+      for (auto [result, output] : llvm::zip(*results, decl.outputs)) {
+        auto converted = exactType(result, output.type, node, at);
+        if (failed(converted))
+          return failure();
+        outputs.push_back(*converted);
+      }
+      return outputs;
+    }
+    SmallVector<AstNode> elements;
+    if (decl.returnShape == ReturnShape::Tuple) {
+      if (node.kind() != "Tuple" ||
+          node.array("elts").size() != decl.outputs.size())
+        return error() << "tuple module return requires an explicit Tuple "
+                          "with matching arity";
+      for (size_t index = 0; index < node.array("elts").size(); ++index)
+        elements.push_back(node.item("elts", index));
+    } else if (decl.returnShape == ReturnShape::Struct) {
+      elements.push_back(node);
+    } else {
+      return error() << "named output mapping is not a SAC module return";
+    }
+    for (auto [element, output] : llvm::zip(elements, decl.outputs)) {
+      FailureOr<Value> value = failure();
+      if (ruleResults(element)) {
+        auto results = lowerRuleResults(element);
+        if (failed(results))
+          return failure();
+        if (results->size() != 1)
+          return error() << "a Rule with several results cannot be one "
+                            "element of a tuple module return";
+        value = results->front();
+      } else {
+        value = expression(element, at, decl.symbol, values, instances,
+                           output.type);
+      }
+      if (failed(value))
+        return failure();
+      auto converted = exactType(*value, output.type, element, at);
+      if (failed(converted))
+        return failure();
+      outputs.push_back(*converted);
+    }
+    return outputs;
+  };
+
   SmallVector<Value> moduleOutputs;
   bool moduleReturned = false;
   for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
@@ -159,26 +346,47 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (statement.kind() == "Return") {
       moduleReturned = true;
       auto values = expressionValues();
-      auto outputs = lowerReturn(decl, statement.child("value"), at, values,
-                                 instances);
+      auto outputs = lowerStructuredReturn(statement.child("value"), values);
       if (failed(outputs))
         return failure();
       moduleOutputs.assign(outputs->begin(), outputs->end());
       continue;
     }
     if (statement.kind() == "Assign" &&
-        statement.array("targets").size() == 1 &&
-        statement.item("targets", 0).kind() == "Name") {
-      StringRef name = statement.item("targets", 0).string("id");
-      if (states.contains(name) || moduleValues.contains(name) ||
-          boundHardwareIdentity(name))
-        return error() << "SAC module locals require fresh immutable Names";
+        statement.array("targets").size() == 1) {
+      AstNode target = statement.item("targets", 0);
+      SmallVector<AstNode> targets;
+      if (target.kind() == "Tuple")
+        for (size_t index = 0; index < target.array("elts").size(); ++index)
+          targets.push_back(target.item("elts", index));
+      else
+        targets.push_back(target);
+      for (AstNode leaf : targets)
+        if (leaf.kind() != "Name")
+          return error() << "SAC module locals require Name targets";
+        else if (states.contains(leaf.string("id")) ||
+                 moduleValues.contains(leaf.string("id")) ||
+                 boundHardwareIdentity(leaf.string("id")))
+          return error() << "SAC module locals require fresh immutable Names";
       auto values = expressionValues();
-      auto value = expression(statement.child("value"), at, decl.symbol, values,
-                              instances);
-      if (failed(value))
-        return failure();
-      moduleValues[name] = *value;
+      AstNode rhs = statement.child("value");
+      SmallVector<Value> results;
+      if (moduleCall(rhs)) {
+        auto call = structuredModuleCall(rhs, values);
+        if (failed(call))
+          return failure();
+        results.assign(call->begin(), call->end());
+      } else {
+        auto value = expression(rhs, at, decl.symbol, values, instances);
+        if (failed(value))
+          return failure();
+        results.push_back(*value);
+      }
+      if (targets.size() != results.size())
+        return error() << "SAC module assignment targets differ in count "
+                          "from the value results";
+      for (auto [leaf, result] : llvm::zip(targets, results))
+        moduleValues[leaf.string("id")] = result;
       continue;
     }
     if (statement.kind() == "Expr")
@@ -193,7 +401,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   if (decl.system && moduleReturned)
     return error() << "@system cannot return a value";
 
-  auto &rules = sourceRules[decl.node.string("name")];
   auto &methods = sourceMethods[decl.node.string("name")];
   for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
     AstNode declaration = decl.node.item("body", i);
@@ -367,7 +574,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               inside, decl.symbol, values, instances);
           if (failed(value))
             return failure();
-          yielded.push_back(*value);
+          auto exact = exactType(*value, callable.results.front(), valueNode,
+                                 inside);
+          if (failed(exact))
+            return failure();
+          yielded.push_back(*exact);
           continue;
         }
 
@@ -394,8 +605,13 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               values, instances);
           if (failed(converted))
             return failure();
+          auto exact = exactType(*converted,
+                                 ownerBoundary(states.lookup(name)).contract().type,
+                                 rhs, inside);
+          if (failed(exact))
+            return failure();
           createOp(inside, statement.location(b.getContext(), source.path),
-                   "sac.store", {values.lookup(name), *converted}, {}, {});
+                   "sac.store", {values.lookup(name), *exact}, {}, {});
           continue;
         }
         if (!locals.contains(name) && values.contains(name))
@@ -439,8 +655,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       return failure();
     if (auto *binding = nestedRuleBinding(declaration.string("name"))) {
       binding->registered = true;
-      // Result-bearing Rules are wired by sac.result in the complete M4
-      // implementation.  This slice diagnoses such a module-level use below.
+      // Module-level reads of this Rule are sac.result operations in the
+      // graph; the legacy result wires stay unused here.
       binding->results.clear();
     }
   }
