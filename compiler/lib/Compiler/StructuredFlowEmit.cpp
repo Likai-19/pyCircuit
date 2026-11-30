@@ -954,8 +954,11 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
 }
 
 LogicalResult BodyEmitter::emitIf(gfir::IfOp branch) {
-  if (!rule && !method)
-    return branch.emitOpError() << "gfir.if requires an ordered Rule or Method";
+  // An arm of a pure helper holds values only; a Rule or Method arm may also
+  // write state, raise effects or guard.
+  if (!rule && !method && !helper)
+    return branch.emitOpError()
+           << "gfir.if requires a Rule, Method or pure helper body";
   auto predicate = value(branch.getPredicate());
   if (failed(predicate))
     return failure();
@@ -1821,6 +1824,18 @@ LogicalResult StructuredEmitter::validateClosedInitial(Value value) {
   }
   if (auto splat = dyn_cast<ac::TableSplatOp>(op))
     return validateClosedInitial(splat.getInput());
+  if (auto call = dyn_cast<func::CallOp>(op)) {
+    // A packaged pure helper applied to closed arguments yields a closed
+    // value; the unit verifier already keeps every helper body pure.
+    Operation *callee = SymbolTable::lookupSymbolIn(package, call.getCalleeAttr());
+    if (!helperNames_.contains(callee))
+      return op->emitOpError()
+             << "state initializer calls a helper outside the package";
+    for (Value argument : call.getOperands())
+      if (failed(validateClosedInitial(argument)))
+        return failure();
+    return success();
+  }
   return op->emitOpError()
          << "structured flow requires a closed scalar/aggregate state initializer";
 }
