@@ -5,6 +5,8 @@
 #include "pycircuit/Dialect/GFIR/GFIROps.h"
 #include "llvm/ADT/SmallVector.h"
 
+#include <optional>
+
 namespace acir::compiler {
 
 // The closed, source-linked structured package used by the flow emitter. The
@@ -14,6 +16,9 @@ struct StructuredProgram {
   gfir::RootOp root;
   llvm::SmallVector<gfir::ModuleOp> definitions;
   unsigned rootIndex = 0;
+  // Engaged when the root carries the clocked_fixedpoint_v1 execution
+  // profile: the root output that is the committed root state.
+  std::optional<unsigned> fixedPoint;
 };
 
 // Validate the structured-package envelope and collect the selected module

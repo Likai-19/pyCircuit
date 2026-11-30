@@ -163,6 +163,23 @@ LogicalResult emitStructured(ModuleOp package, StringRef format,
       {"source_maps", std::move(maps)}};
   if (!parts->simulationMain.empty())
     result["simulation_main"] = parts->simulationMain;
+  if (!parts->portMap.empty()) {
+    auto ports = llvm::json::parse(parts->portMap);
+    if (!ports) {
+      llvm::consumeError(ports.takeError());
+      return package.emitOpError() << "invalid generated flow root port map";
+    }
+    (*ports->getAsObject())["target"] = "flow";
+    result["port_availability"] = std::move(*ports);
+  }
+  // The fixed-point protocol is clocked by construction: the host transfers
+  // exactly one Work/Xfer per tick.
+  if (program->fixedPoint)
+    result["execution_model"] = llvm::json::Object{
+        {"strategy", "timing"},
+        {"protocol", "clocked_fixedpoint_v1"},
+        {"publication_field", ""},
+        {"state_output", *program->fixedPoint}};
   std::string text;
   llvm::raw_string_ostream out(text);
   out << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(result)));

@@ -18,10 +18,12 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <functional>
 #include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -392,6 +394,7 @@ private:
   LogicalResult emitMethod(DefinitionFacts &definition, MethodFacts &method,
                            llvm::raw_ostream &out);
   LogicalResult emitDut(DefinitionFacts &root, llvm::raw_ostream &out);
+  FailureOr<std::string> portMap(DefinitionFacts &root);
   LogicalResult emitRecord(ac::StructOp record, llvm::raw_ostream &out,
                            DenseSet<Operation *> &done);
   LogicalResult validateClosedInitial(Value value);
@@ -1559,6 +1562,11 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
   for (auto [type, member] :
        llvm::zip(definition.outputTypes, definition.outputMembers))
     out << "  " << type << ' ' << member << "{};\n";
+  // A fixed-point execution root has no physical clock or reset ports. The
+  // host drives one reset bit per step instead, and the commit edge of every
+  // state in the root closure honours it.
+  if (program.fixedPoint)
+    out << "  pyc_bit pyc_reset{};\n";
   for (Value argument : module.getBody().front().getArguments()) {
     auto ref = dyn_cast<ac::ModuleRefType>(argument.getType());
     if (!ref)
@@ -1578,6 +1586,10 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
     out << "  pyc_cell<" << state.type << "> &pyc_cell_" << suffix
         << "() { return " << state.member << "; }\n";
   }
+  if (program.fixedPoint && definition.op == program.definitions[program.rootIndex])
+    out << "  const " << definition.states.front().type
+        << " &pyc_committed_state() const { return "
+        << definition.states.front().member << ".q; }\n";
   out << "  void pyc_clear_candidates() {\n";
   for (StateFacts &state : definition.states)
     out << "    " << state.member << ".open = false;\n    " << state.member
@@ -1585,6 +1597,13 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
   for (ChildFacts &child : definition.children)
     out << "    " << child.member << "->pyc_clear_candidates();\n";
   out << "  }\n";
+  if (program.fixedPoint) {
+    out << "  void pyc_propagate_reset() {\n";
+    for (ChildFacts &child : definition.children)
+      out << "    " << child.member << "->pyc_reset = pyc_reset;\n    "
+          << child.member << "->pyc_propagate_reset();\n";
+    out << "  }\n";
+  }
   out << "  void Build() override {\n    SetObjectCapacity("
       << definition.children.size() << ");\n";
   for (ChildFacts &child : definition.children) {
@@ -1663,10 +1682,29 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
   out << "  }\n"
       << "  void Xfer() override {\n    pyc_publish_failure();\n"
       << "    if (pyc_failed()) return;\n";
-  for (StateFacts &state : definition.states)
-    out << "    if (" << state.member << ".pendingOpen) " << state.member
-        << ".q = " << state.member << ".pending;\n    " << state.member
-        << ".pendingOpen = false;\n    " << state.member << ".open = false;\n";
+  std::unique_ptr<BodyEmitter> resetValues;
+  if (program.fixedPoint)
+    resetValues = std::make_unique<BodyEmitter>(*this, definition, out);
+  for (StateFacts &state : definition.states) {
+    if (resetValues) {
+      // The synchronous reset wins over the transaction candidate, as it does
+      // for a register with a reset term.
+      if (failed(validateClosedInitial(state.op.getInitial())))
+        return failure();
+      auto initialValue = resetValues->value(state.op.getInitial());
+      if (failed(initialValue))
+        return failure();
+      out << "    if (pyc_reset.toBool()) {\n      " << state.member
+          << ".q = " << *initialValue << ";\n    } else if (" << state.member
+          << ".pendingOpen) " << state.member << ".q = " << state.member
+          << ".pending;\n";
+    } else {
+      out << "    if (" << state.member << ".pendingOpen) " << state.member
+          << ".q = " << state.member << ".pending;\n";
+    }
+    out << "    " << state.member << ".pendingOpen = false;\n    "
+        << state.member << ".open = false;\n";
+  }
   for (ChildFacts &child : definition.children)
     out << "    " << child.member << "->Xfer();\n";
   out << "    pyc_commit_events();\n  }\n"
@@ -1885,6 +1923,83 @@ LogicalResult StructuredEmitter::emitRecord(ac::StructOp record,
   return success();
 }
 
+// The packed port layout the fixed-point host drives. It follows the legacy
+// physical port list: source inputs, then the clock and reset of the single
+// domain; the first field of a record occupies the high bits.
+FailureOr<std::string> StructuredEmitter::portMap(DefinitionFacts &root) {
+  gfir::ModuleOp module = root.op;
+  ac::HardwareBindings bindings;
+  bindings.owner = module;
+  llvm::json::Array inputs, outputs;
+  auto describe = [&](Type type, StringRef name,
+                      unsigned ordinal) -> FailureOr<llvm::json::Object> {
+    auto wire = legal(name, module);
+    auto width = analysis.getPackedWidth(type, bindings, module);
+    auto leaves = analysis.getLeaves(type, bindings, module);
+    if (failed(wire) || failed(width) || failed(leaves))
+      return failure();
+    llvm::json::Array fields;
+    for (const auto &leaf : *leaves) {
+      llvm::json::Array path;
+      for (auto part : leaf.path)
+        path.emplace_back(part.getValue());
+      fields.emplace_back(llvm::json::Object{
+          {"path", std::move(path)}, {"low", leaf.low}, {"width", leaf.width}});
+    }
+    return llvm::json::Object{{"ordinal", ordinal},
+                              {"name", name},
+                              {"wire", *wire},
+                              {"width", *width},
+                              {"fields", std::move(fields)}};
+  };
+  unsigned ordinal = 0;
+  for (auto [type, raw] :
+       llvm::zip(module.getFunctionType().getInputs(), module.getInputNames())) {
+    auto row = describe(type, cast<StringAttr>(raw).getValue(), ordinal++);
+    if (failed(row))
+      return failure();
+    inputs.emplace_back(std::move(*row));
+  }
+  llvm::json::Object domains;
+  for (auto [role, port] :
+       {std::pair{StringRef("clock"), StringRef("pyc_clk")},
+        std::pair{StringRef("reset"), StringRef("pyc_rst")}}) {
+    std::string name = port.str();
+    auto wire = legal(name, module);
+    if (failed(wire))
+      return failure();
+    domains[role] = ordinal;
+    llvm::json::Object leaf{{"path", llvm::json::Array{}},
+                            {"low", 0},
+                            {"width", 1}};
+    llvm::json::Object pin{{"ordinal", ordinal++},
+                           {"name", name},
+                           {"wire", *wire},
+                           {"width", 1}};
+    pin["fields"] = llvm::json::Array{std::move(leaf)};
+    inputs.emplace_back(std::move(pin));
+  }
+  ordinal = 0;
+  for (auto [type, raw] : llvm::zip(module.getFunctionType().getResults(),
+                                    module.getOutputNames())) {
+    auto row = describe(type, cast<StringAttr>(raw).getValue(), ordinal++);
+    if (failed(row))
+      return failure();
+    (*row)["availability"] = nullptr;
+    outputs.emplace_back(std::move(*row));
+  }
+  llvm::json::Value map(llvm::json::Object{{"schema_version", 1},
+                                           {"target", "cpp"},
+                                           {"inputs", std::move(inputs)},
+                                           {"outputs", std::move(outputs)},
+                                           {"domains", std::move(domains)},
+                                           {"controls", llvm::json::Array{}}});
+  std::string text;
+  llvm::raw_string_ostream stream(text);
+  stream << map;
+  return text;
+}
+
 LogicalResult StructuredEmitter::emitDut(DefinitionFacts &root,
                                          llvm::raw_ostream &out) {
   auto policy = program.root.getExecutionPolicyAttr();
@@ -1897,6 +2012,16 @@ LogicalResult StructuredEmitter::emitDut(DefinitionFacts &root,
       << "class pyc_dut final {\npublic:\n  struct Inputs {\n";
   for (auto [type, member] : llvm::zip(root.inputTypes, root.inputMembers))
     out << "    " << type << ' ' << member << "{};\n";
+  // The fixed-point protocol names the reset wire like the legacy physical
+  // port, so the same host bridge drives either target.
+  std::string resetWire;
+  if (program.fixedPoint) {
+    auto wire = legal("pyc_rst", program.root.getOperation());
+    if (failed(wire))
+      return failure();
+    resetWire = *wire;
+    out << "    gfsim::Bits<1> " << resetWire << "{};\n";
+  }
   out << "  };\n  struct Outputs {\n";
   for (auto [type, member] : llvm::zip(root.outputTypes, root.outputMembers))
     out << "    " << type << ' ' << member << "{};\n";
@@ -1909,12 +2034,18 @@ LogicalResult StructuredEmitter::emitDut(DefinitionFacts &root,
       << "  void drive(const Inputs &inputs) {\n";
   for (StringRef member : root.inputMembers)
     out << "    root_->" << member << " = inputs." << member << ";\n";
+  if (program.fixedPoint)
+    out << "    root_->pyc_reset = inputs." << resetWire << ";\n"
+        << "    root_->pyc_propagate_reset();\n";
   out << "  }\n  Outputs sample() const { return {";
   llvm::interleaveComma(root.outputMembers, out, [&](StringRef member) {
     out << "root_->" << member;
   });
-  out << "}; }\n"
-      << "  bool evaluate(bool check) {\n    root_->Work();\n"
+  out << "}; }\n";
+  if (program.fixedPoint)
+    out << "  const auto &committed_state() const {\n"
+        << "    return root_->pyc_committed_state();\n  }\n";
+  out << "  bool evaluate(bool check) {\n    root_->Work();\n"
       << "    if (check) root_->pyc_publish_failure();\n"
       << "    return !check || !failed();\n  }\n"
       << "  bool step() { system_.Step(); return !failed(); }\n"
@@ -2050,6 +2181,12 @@ FailureOr<FinalCppSourceParts> StructuredEmitter::run() {
       return failure();
     out.flush();
   }
+  if (program.fixedPoint) {
+    auto map = portMap(root);
+    if (failed(map))
+      return failure();
+    parts.portMap = *map;
+  }
   if (program.root.getKind() == "system")
     parts.simulationMain = flowSimulationMainText().str();
   return parts;
@@ -2084,10 +2221,25 @@ FailureOr<StructuredProgram> analyzeStructuredProgram(ModuleOp package) {
   if (result.root.getSystemSamplesAttr())
     return result.root.emitOpError()
            << "structured flow does not yet execute explicit System samples";
-  if (auto policy = result.root.getExecutionPolicyAttr();
-      policy && (policy.get("profile") || policy.get("state_output")))
-    return result.root.emitOpError()
-           << "structured flow does not yet emit execution-profile adapters";
+  if (auto policy = result.root.getExecutionPolicyAttr()) {
+    auto profile = policy.get("profile");
+    auto stateOutput = policy.get("state_output");
+    if (profile || stateOutput) {
+      if (!profile || !stateOutput ||
+          cast<StringAttr>(profile).getValue() != "clocked_fixedpoint_v1")
+        return result.root.emitOpError()
+               << "structured flow supports only the clocked_fixedpoint_v1 "
+                  "execution profile";
+      auto ordinal = dyn_cast<IntegerAttr>(stateOutput);
+      if (!ordinal || ordinal.getValue().getZExtValue() > 1)
+        return result.root.emitOpError()
+               << "execution state_output must be 0 or 1";
+      if (result.root.getKind() != "module")
+        return result.root.emitOpError()
+               << "a fixed-point execution root must be a module";
+      result.fixedPoint = ordinal.getValue().getZExtValue();
+    }
+  }
   SymbolTable symbols(package);
   auto root = dyn_cast_or_null<gfir::ModuleOp>(
       symbols.lookup(result.root.getCalleeAttr().getValue()));
@@ -2098,6 +2250,33 @@ FailureOr<StructuredProgram> analyzeStructuredProgram(ModuleOp package) {
   if (root.getFunctionType().getNumInputs() != 0 &&
       result.root.getKind() == "system")
     return root.emitOpError() << "a closed System root cannot have inputs";
+  if (result.fixedPoint) {
+    // The fixed-point protocol transfers one root state between the host and
+    // the design. The root owns exactly one, and publishes its committed
+    // value as the declared state output.
+    gfir::VarOp sole;
+    for (Operation &op : root.getBody().front())
+      if (auto var = dyn_cast<gfir::VarOp>(op)) {
+        if (sole)
+          return var.emitOpError()
+                 << "a fixed-point execution root owns exactly one state";
+        sole = var;
+      }
+    auto yield =
+        dyn_cast_or_null<gfir::YieldOp>(root.getBody().front().getTerminator());
+    if (!sole)
+      return root.emitOpError()
+             << "a fixed-point execution root requires exactly one state";
+    if (!yield || *result.fixedPoint >= yield.getNumOperands())
+      return root.emitOpError()
+             << "execution state_output names no root module output";
+    auto read = yield->getOperand(*result.fixedPoint)
+                    .getDefiningOp<gfir::ReadOp>();
+    if (!read || read.getState().getDefiningOp<gfir::VarOp>() != sole)
+      return root.emitOpError()
+             << "fixed-point flow state output must be the committed read of "
+                "the sole root state";
+  }
   WalkResult walk = package.walk([&](Operation *op) -> WalkResult {
     if (auto constant = dyn_cast<ac::BitsConstant4Op>(op)) {
       StringRef pattern = constant.getPattern();
