@@ -56,6 +56,7 @@ struct ChildFacts {
   gfir::InstanceOp op;
   unsigned callee = 0;
   std::string member;
+  uint64_t observationBase = 0;
 };
 
 struct RuleFacts {
@@ -91,6 +92,10 @@ struct DefinitionFacts {
   DenseMap<Operation *, unsigned> childIndices;
   DenseMap<Value, std::string> formalMembers;
   DenseMap<Value, std::string> inputExpressions;
+  // Total observation slots this definition's own rules carry, followed by
+  // the recursive total over its child instances.
+  uint64_t ownObservations = 0;
+  uint64_t totalObservations = 0;
 };
 
 class StructuredEmitter;
@@ -1280,8 +1285,10 @@ LogicalResult StructuredEmitter::prepare() {
 
   // Collect local writers and observations after all state indices exist.
   for (DefinitionFacts &definition : definitions_) {
+    // Observation offsets are module-local and accumulate across rules, so
+    // every instance of this definition writes to its own base plus these.
+    uint64_t localObservationBase = 0;
     for (RuleFacts &rule : definition.rules) {
-      uint64_t localObservationBase = 0;
       for (Value capture : rule.op.getCaptures()) {
         if (isa<ac::StateType, ac::ModuleRefType, ac::QueueType,
                 ac::PrimitiveType>(capture.getType()) ||
@@ -1325,6 +1332,7 @@ LogicalResult StructuredEmitter::prepare() {
       if (effects.wasInterrupted())
         return failure();
     }
+    definition.ownObservations = localObservationBase;
     for (MethodFacts &method : definition.methods) {
       DenseMap<Value, Value> captures;
       const unsigned explicitInputs = method.op.getFunctionType().getNumInputs();
@@ -1366,13 +1374,28 @@ LogicalResult StructuredEmitter::prepare() {
           state->writers.push_back(rule.op);
     }
   }
+  // Observation bases: each child instance writes its own observations into
+  // a slice of its parent's space; the root's space covers the whole tree.
+  std::function<uint64_t(DefinitionFacts &)> observationTotal =
+      [&](DefinitionFacts &definition) -> uint64_t {
+    if (definition.totalObservations)
+      return definition.totalObservations;
+    uint64_t total = definition.ownObservations;
+    for (ChildFacts &child : definition.children)
+      total += observationTotal(definitions_[child.callee]);
+    definition.totalObservations = total;
+    return total;
+  };
   for (DefinitionFacts &definition : definitions_) {
-    if (definition.op != definitions_[program.rootIndex].op &&
-        llvm::any_of(definition.rules, [](const RuleFacts &rule) {
-          return !rule.observations.empty();
-        }))
-      return definition.op.emitOpError()
-             << "observations on child occurrences are not implemented yet";
+    uint64_t cursor = definition.ownObservations;
+    for (ChildFacts &child : definition.children) {
+      child.observationBase = cursor;
+      cursor += observationTotal(definitions_[child.callee]);
+    }
+  }
+  observationCount_ = observationTotal(
+      definitions_[program.rootIndex]);
+  for (DefinitionFacts &definition : definitions_) {
     for (StateFacts &state : definition.states)
       if (state.writers.size() > 1)
         return state.op.emitOpError()
@@ -1631,7 +1654,8 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
         << "    AddSubmodule(" << child.member << ");\n"
         << "    " << child.member
         << "->pyc_bind(pyc_sink_, pyc_instance_ + \"/\" + "
-        << child.member << "->Name(), 0);\n";
+        << child.member << "->Name(), pyc_observation_base_ + "
+        << child.observationBase << ");\n";
   }
   DenseMap<Value, Value> noCaptures;
   for (ChildFacts &child : definition.children) {
@@ -1789,12 +1813,17 @@ FailureOr<std::string> StructuredEmitter::observationMetadata() {
     return text;
   }
   out << "  static const pyc_flow_observation entries[] = {\n";
-  uint64_t ordinal = 0;
-  for (DefinitionFacts &definition : definitions_) {
-    for (RuleFacts &rule : definition.rules) {
-      for (gfir::EffectOp effect : rule.observations) {
-        auto identity = effect->getAttrOfType<DictionaryAttr>("observation_id");
-        auto registration = emissionMetadataJson(identity.get("registration"), effect);
+  std::function<LogicalResult(DefinitionFacts &, uint64_t,
+                              const std::string &)>
+      emitEntries = [&](DefinitionFacts &definition, uint64_t instanceBase,
+                        const std::string &path) -> LogicalResult {
+    for (RuleFacts &rule : definition.rules)
+      for (auto [observation, effect] :
+           llvm::enumerate(rule.observations)) {
+        auto identity =
+            effect->getAttrOfType<DictionaryAttr>("observation_id");
+        auto registration =
+            emissionMetadataJson(identity.get("registration"), effect);
         auto spec = emissionMetadataJson(effect.getSpecAttr(), effect);
         Builder builder(effect.getContext());
         auto siteIdentity = builder.getDictionaryAttr(
@@ -1806,16 +1835,26 @@ FailureOr<std::string> StructuredEmitter::observationMetadata() {
           return failure();
         auto report = effect.getSpecAttr().getAs<StringAttr>("name");
         const size_t count = std::max<size_t>(1, effect.getValues().size());
-        for (size_t lane = 0; lane < count; ++lane, ++ordinal)
-          out << "    {" << ordinal << ", " << quoted(effect.getKind())
-              << ", " << quoted("root") << ", " << quoted(*registration)
-              << ", " << quoted(*site) << ", " << quoted(*spec) << ", "
+        const uint64_t base =
+            instanceBase + rule.observationOffsets[observation];
+        for (size_t lane = 0; lane < count; ++lane)
+          out << "    {" << (base + lane) << ", " << quoted(effect.getKind())
+              << ", " << quoted(path) << ", " << quoted(*registration) << ", "
+              << quoted(*site) << ", " << quoted(*spec) << ", "
               << (effect.getValues().empty() ? "false" : "true") << ", "
               << quoted(report ? report.getValue() : StringRef()) << ", "
               << lane << ", " << count << "},\n";
       }
-    }
-  }
+    for (ChildFacts &child : definition.children)
+      if (failed(emitEntries(definitions_[child.callee],
+                             instanceBase + child.observationBase,
+                             path + "/" +
+                                 child.op.getSymName().str())))
+        return failure();
+    return success();
+  };
+  if (failed(emitEntries(definitions_[program.rootIndex], 0, "root")))
+    return failure();
   out << "  };\n  return entries;\n}\n";
   return text;
 }

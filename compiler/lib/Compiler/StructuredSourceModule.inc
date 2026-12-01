@@ -281,14 +281,26 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         "module call arguments differ from the callee declaration");
     if (failed(actuals))
       return failure();
-    SmallVector<Value> inputs;
+    // Module-reference actuals bind the instance itself; ordinary actuals
+    // evaluate through the call with the instance as its receiver.
+    SmallVector<Value> instanceParams, inputs;
+    SmallVector<Type> inputTypes;
     for (auto [index, node] : llvm::enumerate(*actuals)) {
+      Type target = signature.getInput(index);
+      if (isa<ac::ModuleRefType>(target)) {
+        auto value = expression(node, at, decl.symbol, values, instances);
+        if (failed(value))
+          return failure();
+        if ((*value).getType() != target)
+          return error() << "instance parameter type differs from its formal";
+        instanceParams.push_back(*value);
+        continue;
+      }
       auto value = expression(node, at, decl.symbol, values, instances,
-                              signature.getInput(index));
+                              target);
       if (failed(value))
         return failure();
       auto converted = [&]() -> FailureOr<Value> {
-        Type target = signature.getInput(index);
         if (isa<ac::BitsType>((*value).getType()) && isa<ac::BitsType>(target)) {
           // A callee's wider unsigned input boundary zero-extends a narrower
           // unsigned Bits actual, matching the legacy module-call boundary.
@@ -312,6 +324,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       if (failed(converted))
         return failure();
       inputs.push_back(*converted);
+      inputTypes.push_back(target);
     }
     StringRef calleeName =
         function.kind() == "Name" ? function.string("id") : binding->remote;
@@ -322,11 +335,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     Location location = call.location(b.getContext(), source.path);
     Type handleType = ac::ModuleRefType::get(b.getContext(), binding->symbol);
     Operation *instance = createOp(
-        at, location, "sac.instance", {}, {handleType},
+        at, location, "sac.instance", instanceParams, {handleType},
         {at.getNamedAttr("sym_name", at.getStringAttr(name)),
          at.getNamedAttr("callee", binding->symbol)});
     SmallVector<Type> callInputs{handleType};
-    llvm::append_range(callInputs, signature.getInputs());
+    llvm::append_range(callInputs, inputTypes);
     SmallVector<Value> operands{instance->getResult(0)};
     llvm::append_range(operands, inputs);
     Operation *evaluation = createOp(
