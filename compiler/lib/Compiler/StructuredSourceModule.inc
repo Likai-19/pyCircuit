@@ -1280,11 +1280,79 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             call.child("func").child("value").string("id");
         StringRef methodName = call.child("func").string("attr");
         auto receiver = callValues.find(receiverName);
-        if (receiver == callValues.end())
-          return std::optional<SmallVector<Value>>{};
         auto refType =
             dyn_cast<ac::ModuleRefType>(receiver->second.getType());
         if (!refType) {
+          // A memory handle's fixed interfaces: request proposes a read of
+          // the address, write stores the data, result yields the committed
+          // response.
+          if (auto memoryType =
+                  dyn_cast<ac::PrimitiveType>(receiver->second.getType())) {
+            Type element = memoryType.getPayload();
+            SmallVector<Type> argTypes, resultTypes;
+            if (methodName == "request") {
+              argTypes.push_back(Type());
+            } else if (methodName == "write") {
+              argTypes.push_back(Type());
+              argTypes.push_back(element);
+            } else if (methodName == "result") {
+              resultTypes.push_back(element);
+            } else {
+              return error() << "unknown memory interface '" << methodName
+                             << "'";
+            }
+            if (!call.array("keywords").empty() ||
+                call.array("args").size() != argTypes.size())
+              return error() << "memory " << methodName
+                             << " takes its positional arguments only";
+            SmallVector<Value> actuals;
+            for (auto [index, expected] : llvm::enumerate(argTypes)) {
+              AstNode actualNode = call.item("args", index);
+              auto value = expression(actualNode, callAt, decl.symbol,
+                                      callValues, instances, expected);
+              if (failed(value))
+                return failure();
+              // The address keeps any Bits spelling; the data is the element.
+              if (expected) {
+                auto converted = exactType(*value, expected, actualNode,
+                                           callAt);
+                if (failed(converted))
+                  return failure();
+                value = converted;
+              } else if (!isa<ac::BitsType>(value->getType())) {
+                return error() << "a memory address requires fixed bits";
+              }
+              actuals.push_back(*value);
+            }
+            for (Type &argument : argTypes)
+              if (!argument)
+                argument = actuals[&argument - argTypes.data()].getType();
+            SmallVector<Type> callInputs{receiver->second.getType()};
+            llvm::append_range(callInputs, argTypes);
+            FunctionType callType = FunctionType::get(b.getContext(),
+                                                      callInputs, resultTypes);
+            SmallVector<Value> operands{receiver->second};
+            llvm::append_range(operands, actuals);
+            Operation *invocation = createOp(
+                callAt, call.location(b.getContext(), source.path),
+                "sac.call", operands, resultTypes,
+                {callAt.getNamedAttr("interface",
+                                     callAt.getStringAttr(methodName)),
+                 callAt.getNamedAttr("function_type",
+                                     TypeAttr::get(callType)),
+                 callAt.getNamedAttr(
+                     "operandSegmentSizes",
+                     b.getDenseI32ArrayAttr(
+                         {1, static_cast<int32_t>(argTypes.size())}))},
+                0);
+            // A response lane is authoritative, like a queue status lane.
+            for (Value result : invocation->getResults())
+              if (isa<ac::BitsType>(result.getType()))
+                fixedValues.insert(result);
+            return std::optional<SmallVector<Value>>(
+                llvm::map_to_vector(invocation->getResults(),
+                                    [](Value value) { return value; }));
+          }
           // A queue handle's fixed interfaces: push stages the payload,
           // pop and peek yield it, status yields the three raw views.
           auto queueType =
@@ -1577,8 +1645,9 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
           continue;
         }
         if (armCall.kind() != "Call")
-          return error() << "structured Rule if arms support assignments, "
-                          "asserts and call effects";
+          return mlir::emitError(armStatement.location(b.getContext(), source.path))
+                 << "structured Rule if arms support assignments, "
+                    "asserts and call effects";
         auto invocation = methodCall(armCall, armAt, armValues);
         if (failed(invocation))
           return failure();
@@ -1586,14 +1655,21 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
           // A call statement discards its results; its effects remain.
           continue;
         }
-        return error() << "structured Rule if arms support assignments, "
-                        "asserts and call effects";
+        return mlir::emitError(armStatement.location(b.getContext(), source.path))
+               << "structured Rule if arms support call effects only, got '"
+               << armCall.child("func").kind() << "' " << armStatement.kind()
+               << " receiver="
+               << (armCall.child("func").child("value").kind() == "Name"
+                       ? armCall.child("func").child("value").string("id")
+                       : StringRef("?"))
+               << " method=" << armCall.child("func").string("attr");
       }
       if (armStatement.kind() != "Assign" ||
           armStatement.array("targets").size() != 1 ||
           !armStatement.child("value"))
-        return error() << "structured Rule if arms support assignments, "
-                          "asserts and call effects";
+        return mlir::emitError(armStatement.location(b.getContext(), source.path))
+               << "structured Rule if arms support assignments, "
+                  "asserts and call effects";
       AstNode armTarget = armStatement.item("targets", 0);
       if (armTarget.kind() != "Name") {
         if (failed(lowerProjection(armTarget, armStatement.child("value"),

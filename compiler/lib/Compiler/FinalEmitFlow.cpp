@@ -234,6 +234,82 @@ private:
   uint32_t creditPops_ = 0;
 };
 
+// One synchronous memory. Work stages the accesses of ordered bodies; the
+// owning module commits them on the edge, a write after the read it feeds.
+// A response outlives its request by two idle edges: the first retains it,
+// the second invalidates it after Work. Reset drops the response, keeps the
+// RAM. An out-of-range read returns zero and an out-of-range write is void.
+template <class T> class pyc_flow_memory {
+public:
+  pyc_flow_memory(std::string name, std::uint32_t depth)
+      : name_(std::move(name)), depth_(depth), storage_(depth, T{}) {}
+
+  // One access per port per step: a second one inhibits its Rule.
+  bool tx_request_ok() const { return !request_; }
+  void stage_request(std::uint64_t address) {
+    request_ = true;
+    address_ = address;
+  }
+  bool tx_write_ok() const { return !write_; }
+  void stage_write(std::uint64_t address, const T &data) {
+    write_ = true;
+    writeAddress_ = address;
+    writeData_ = data;
+  }
+  // A reached result without a response inhibits its Rule.
+  bool tx_result_ok() const { return valid_; }
+  const T &result() const { return response_; }
+  // A byte memory reads the committed storage as it stands.
+  const T &read(std::uint64_t address) const {
+    static const T zero{};
+    return address < depth_ ? storage_[address] : zero;
+  }
+
+  void commit() {
+    if (request_) {
+      response_ = read(address_);
+      valid_ = true;
+      idle_ = 0;
+    } else if (valid_ && ++idle_ >= 2) {
+      valid_ = false;
+    }
+    if (write_ && writeAddress_ < depth_)
+      storage_[writeAddress_] = writeData_;
+    clear();
+  }
+
+  // Transactions scope their accesses like queue transfers.
+  void tx_begin() { requestMark_ = request_; writeMark_ = write_; }
+  void tx_end() {}
+  void tx_abort() {
+    request_ = requestMark_;
+    write_ = writeMark_;
+  }
+  void tx_clear_journal() { clear(); }
+
+  void reset() {
+    valid_ = false;
+    idle_ = 0;
+    clear();
+  }
+
+private:
+  void clear() {
+    request_ = write_ = false;
+    requestMark_ = writeMark_ = false;
+  }
+  std::string name_;
+  std::uint32_t depth_;
+  std::vector<T> storage_;
+  T response_{};
+  T writeData_{};
+  std::uint64_t address_ = 0, writeAddress_ = 0;
+  bool valid_ = false;
+  unsigned idle_ = 0;
+  bool request_ = false, write_ = false;
+  bool requestMark_ = false, writeMark_ = false;
+};
+
 // select: the first value when the condition is true.
 template <class T> T pyc_choose(pyc_bit condition, T whenTrue, T whenFalse) {
   return condition.toBool() ? whenTrue : whenFalse;

@@ -64,6 +64,11 @@ struct QueueFacts {
   std::string member;
 };
 
+struct MemoryFacts {
+  gfir::MemoryOp op;
+  std::string member;
+};
+
 struct RuleFacts {
   gfir::RuleOp op;
   std::string function;
@@ -93,6 +98,8 @@ struct DefinitionFacts {
   SmallVector<ChildFacts> children;
   SmallVector<QueueFacts> queues;
   DenseMap<Operation *, unsigned> queueIndices;
+  SmallVector<MemoryFacts> memories;
+  DenseMap<Operation *, unsigned> memoryIndices;
   DenseMap<Operation *, unsigned> stateIndices;
   DenseMap<Operation *, unsigned> ruleIndices;
   DenseMap<Operation *, unsigned> methodIndices;
@@ -633,6 +640,16 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
     define(queue.getHandle(), definition.queues[found->second].member);
     return success();
   }
+  if (auto memory = dyn_cast<gfir::MemoryOp>(op)) {
+    if (rule || method || helper)
+      return memory.emitOpError()
+             << "a memory declaration belongs in the module graph";
+    auto found = definition.memoryIndices.find(memory);
+    if (found == definition.memoryIndices.end())
+      return memory.emitOpError() << "memory is not local to this module";
+    define(memory.getHandle(), definition.memories[found->second].member);
+    return success();
+  }
   if (auto result = dyn_cast<gfir::ResultOp>(op)) {
     if (rule || method || helper)
       return result.emitOpError() << "gfir.result belongs in the module graph";
@@ -732,6 +749,66 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
   if (auto call = dyn_cast<gfir::CallOp>(op); call && (rule || method)) {
     if (!call.getInterfaceAttr())
       return call.emitOpError() << "module evaluation is only valid in the graph";
+    // A memory receiver stages its access: one request or write per port,
+    // and a result that needs a response or inhibits the Rule.
+    if (!call.getSelfAttr() &&
+        isa<ac::PrimitiveType>(call.getReceiver().getType())) {
+      Value memoryReceiver = call.getReceiver();
+      while (auto argument = dyn_cast<BlockArgument>(memoryReceiver)) {
+        auto captured = captures_.find(argument);
+        if (captured == captures_.end())
+          break;
+        memoryReceiver = captured->second;
+      }
+      auto memoryOp =
+          dyn_cast_or_null<gfir::MemoryOp>(memoryReceiver.getDefiningOp());
+      if (!memoryOp)
+        return call.emitOpError()
+               << "memory access receiver is not a local memory";
+      auto memoryFound = definition.memoryIndices.find(memoryOp);
+      if (memoryFound == definition.memoryIndices.end())
+        return call.emitOpError() << "memory access receiver is not local";
+      MemoryFacts &memory = definition.memories[memoryFound->second];
+      StringRef interface = call.getInterfaceAttr().getValue();
+      if (interface == "request" || interface == "write") {
+        const size_t expected = interface == "request" ? 1 : 2;
+        if (call.getInputs().size() != expected ||
+            !call.getOutputs().empty())
+          return call.emitOpError()
+                 << "memory " << interface << " takes its address"
+                 << (expected == 2 ? " and data" : "") << " only";
+        SmallVector<std::string> actuals;
+        for (Value input : call.getInputs()) {
+          auto expression = value(input);
+          if (failed(expression))
+            return failure();
+          // The address is an unsigned index; the data stays typed.
+          actuals.push_back(actuals.empty() ? "(" + *expression + ").value()"
+                                            : *expression);
+        }
+        out << "    if (" << memory.member << ".tx_" << interface << "_ok()) "
+            << memory.member << ".stage_" << interface << "(";
+        llvm::interleaveComma(actuals, out);
+        out << ");\n"
+            << "    else return false;\n";
+        return success();
+      }
+      if (interface == "result") {
+        if (call.getOutputs().size() != 1 || !call.getInputs().empty())
+          return call.emitOpError()
+                 << "memory result requires one result";
+        auto resultType = emitter.type(call.getOutputs().front().getType(), call);
+        if (failed(resultType))
+          return failure();
+        out << "    if (!" << memory.member
+              << ".tx_result_ok()) return false;\n";
+        define(call.getOutputs().front(), *resultType,
+               memory.member + ".result()");
+        return success();
+      }
+      return call.emitOpError() << "unknown memory interface '" << interface
+                                << "'";
+    }
     // A queue receiver inside an ordered body stages its transfer; the
     // transfer itself lands when the module commits the cycle. A self call
     // has no receiver.
@@ -1610,9 +1687,15 @@ LogicalResult StructuredEmitter::prepare() {
           return failure();
         facts.queueIndices[queue] = facts.queues.size();
         facts.queues.push_back({queue, "pyc_queue_" + *name});
-      } else if (isa<gfir::MemoryOp>(op)) {
-        return op.emitOpError()
-               << "structured flow has not implemented this module resource yet";
+      } else if (auto memory = dyn_cast<gfir::MemoryOp>(op)) {
+        auto name = legal(memory.getSymName(), memory);
+        if (failed(name))
+          return failure();
+        if (memory.getKind() != "sync_mem" && memory.getKind() != "byte_mem")
+          return memory.emitOpError()
+                 << "structured flow supports sync_mem and byte_mem only";
+        facts.memoryIndices[memory] = facts.memories.size();
+        facts.memories.push_back({memory, "pyc_memory_" + *name});
       }
     }
     definitions_.push_back(std::move(facts));
@@ -1807,10 +1890,11 @@ LogicalResult StructuredEmitter::collectTransactionCells(
         call.emitOpError() << "module evaluation is invalid in a transaction";
         return failure();
       }
-      // A queue access stages its own transfer; the queue commits it on the
-      // same edge and contributes no transaction cell here.
+      // A queue or memory access stages its own transfer; the resource
+      // commits it on the same edge and contributes no transaction cell.
       if (!call.getSelfAttr() &&
-          isa<ac::QueueType>(call.getReceiver().getType()))
+          (isa<ac::QueueType>(call.getReceiver().getType()) ||
+           isa<ac::PrimitiveType>(call.getReceiver().getType())))
         continue;
       DefinitionFacts *target = &owner;
       std::string receiver = object.str();
@@ -2081,10 +2165,14 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
   for (ChildFacts &child : definition.children)
     out << "    " << child.member << "->pyc_clear_candidates();\n";
   out << "  }\n";
+  // Transactions scope queue transfers and memory accesses alike, own and
+  // through children.
   for (StringRef phase : {"begin", "end", "abort"}) {
     out << "  void pyc_queue_tx_" << phase << "() {\n";
     for (QueueFacts &queue : definition.queues)
       out << "    " << queue.member << ".tx_" << phase << "();\n";
+    for (MemoryFacts &memory : definition.memories)
+      out << "    " << memory.member << ".tx_" << phase << "();\n";
     for (ChildFacts &child : definition.children)
       out << "    " << child.member << "->pyc_queue_tx_" << phase << "();\n";
     out << "  }\n";
@@ -2108,6 +2196,10 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
     out << "  void " << action << "() {\n";
     for (QueueFacts &queue : definition.queues)
       out << "    " << queue.member << "." << method << "();\n";
+    // A new pass starts every staged access over.
+    if (method == "tx_clear_journal")
+      for (MemoryFacts &memory : definition.memories)
+        out << "    " << memory.member << ".tx_clear_journal();\n";
     for (ChildFacts &child : definition.children)
       out << "    " << child.member << "->" << action << "();\n";
     out << "  }\n";
@@ -2272,6 +2364,8 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
   }
   for (QueueFacts &queue : definition.queues)
     out << "    " << queue.member << ".commit();\n";
+  for (MemoryFacts &memory : definition.memories)
+    out << "    " << memory.member << ".commit();\n";
   for (ChildFacts &child : definition.children)
     out << "    " << child.member << "->Xfer();\n";
   out << "    pyc_commit_events();\n  }\n"
@@ -2291,6 +2385,8 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
   }
   for (QueueFacts &queue : definition.queues)
     out << "    " << queue.member << ".reset();\n";
+  for (MemoryFacts &memory : definition.memories)
+    out << "    " << memory.member << ".reset();\n";
   out << "    ResetChildren();\n  }\n"
       << "  void ReportStat() override { ReportChildren(); }\n";  for (RuleFacts &rule : definition.rules)
     if (failed(emitRule(definition, rule, out)))
@@ -2334,6 +2430,14 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
         << queue.op.getDepthAttr().getInt() << "U, "
         << (queue.op.getPolicy() == "downstream_pop" ? "true" : "false")
         << "};\n";
+  }
+  for (MemoryFacts &memory : definition.memories) {
+    auto elementType = type(memory.op.getElement(), memory.op);
+    if (failed(elementType))
+      return failure();
+    out << "  pyc_flow_memory<" << *elementType << "> " << memory.member
+        << "{" << quoted(memory.op.getSymName()) << ", "
+        << memory.op.getDepthAttr().getInt() << "U};\n";
   }
   out << "};\n";
   for (size_t index = 1; index < components.size(); ++index)
