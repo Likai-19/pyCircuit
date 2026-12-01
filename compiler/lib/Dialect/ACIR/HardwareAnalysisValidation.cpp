@@ -68,6 +68,14 @@ LogicalResult primitiveSchema(const HardwareAnalysis &analysis,
   auto payload = TypeParamType::get(
       op.getContext(), FlatSymbolRefAttr::get(op.getContext(), op.getSymName()),
       StringAttr::get(op.getContext(), "T"));
+  auto evaluateWidth = [&](BitsType bits) -> FailureOr<Attribute> {
+    if (auto literal = bits.getLiteralWidth())
+      return Attribute(literal);
+    auto expression = dyn_cast_or_null<StaticExprAttr>(bits.getWidthSpec());
+    if (!expression)
+      return op.emitOpError() << "trusted primitive Bits requires a valid width";
+    return analysis.evaluateStatic(expression, {}, op);
+  };
   for (auto [index, name] : llvm::enumerate(inputs)) {
     Type type = sig.getInput(index);
     if (name == "d" || name == "init" || name == "wdata" || name == "in_data") {
@@ -81,15 +89,16 @@ LogicalResult primitiveSchema(const HardwareAnalysis &analysis,
       return op.emitOpError()
              << "trusted primitive control/address/strobe pins require bits";
     if (name.contains("addr")) {
-      auto tree = bits.getWidth().getTree();
-      auto ref = tree.getAs<DictionaryAttr>("ref");
+      auto expression = dyn_cast_or_null<StaticExprAttr>(bits.getWidthSpec());
+      auto ref = expression ? expression.getTree().getAs<DictionaryAttr>("ref")
+                            : DictionaryAttr();
       if (!ref || !ref.getAs<StringAttr>("name") ||
           ref.getAs<StringAttr>("name").getValue() != "ADDR_WIDTH" ||
           ref.getAs<FlatSymbolRefAttr>("owner").getValue() != op.getSymName())
         return op.emitOpError()
                << "trusted memory address width must reference ADDR_WIDTH";
     } else if (name != "wstrb") {
-      auto value = analysis.evaluateStatic(bits.getWidth(), {}, op);
+      auto value = evaluateWidth(bits);
       if (failed(value))
         return failure();
       auto integer = dyn_cast<MathIntAttr>(*value);
@@ -108,7 +117,7 @@ LogicalResult primitiveSchema(const HardwareAnalysis &analysis,
           : "trusted FIFO status output must be one bit";
       if (!bits)
         return op.emitOpError() << message;
-      auto width = analysis.evaluateStatic(bits.getWidth(), {}, op);
+      auto width = evaluateWidth(bits);
       auto integer = succeeded(width) ? dyn_cast<MathIntAttr>(*width) : MathIntAttr();
       if (!integer || integer.getCanonicalValue() != "1")
         return op.emitOpError() << message;

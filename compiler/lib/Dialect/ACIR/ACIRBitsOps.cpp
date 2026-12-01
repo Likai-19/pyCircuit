@@ -26,6 +26,12 @@ std::optional<llvm::APSInt> literalInteger(StaticExprAttr expression) {
     return std::nullopt;
   return llvm::APSInt(integer.getCanonicalValue());
 }
+std::optional<llvm::APSInt> literalWidth(BitsType type) {
+  auto width = type.getLiteralWidth();
+  if (!width)
+    return std::nullopt;
+  return llvm::APSInt(width.getCanonicalValue());
+}
 bool isPositive(const llvm::APSInt &value) {
   return !value.isNegative() && !value.isZero();
 }
@@ -34,7 +40,7 @@ bool isClosed(StringRef value, ArrayRef<StringRef> choices) {
 }
 LogicalResult requireOneBit(BitsType type, Operation *operation,
                             StringRef description) {
-  auto width = literalInteger(type.getWidth());
+  auto width = literalWidth(type);
   if (!width || *width != 1)
     return operation->emitOpError()
            << description << " requires canonical literal width one";
@@ -52,7 +58,7 @@ LogicalResult BitsConstantOp::verify() {
                                     getValue().getTree())))
     return failure();
   auto value = literalInteger(getValue());
-  auto width = literalInteger(getResult().getType().getWidth());
+  auto width = literalWidth(getResult().getType());
   if (value && value->isNegative())
     return emitOpError() << "bits constant must be nonnegative";
   if (value && width && width->getActiveBits() <= 64 &&
@@ -68,7 +74,7 @@ LogicalResult BitsConstant4Op::verify() {
       }))
     return emitOpError()
            << "pattern requires nonempty canonical lowercase 0/1/x/z";
-  auto width = literalInteger(getResult().getType().getWidth());
+  auto width = literalWidth(getResult().getType());
   if (!width || width->isNegative() || width->getActiveBits() > 64 ||
       width->getZExtValue() != pattern.size())
     return emitOpError()
@@ -124,7 +130,7 @@ LogicalResult BitsConcatOp::verify() {
   uint64_t total = 0;
   bool allLiteral = true;
   for (Value input : getInputs()) {
-    auto width = literalInteger(cast<BitsType>(input.getType()).getWidth());
+    auto width = literalWidth(cast<BitsType>(input.getType()));
     if (!width || width->isNegative() || width->getActiveBits() > 64 ||
         total > std::numeric_limits<uint64_t>::max() - width->getZExtValue()) {
       allLiteral = false;
@@ -132,7 +138,7 @@ LogicalResult BitsConcatOp::verify() {
     }
     total += width->getZExtValue();
   }
-  auto resultWidth = literalInteger(getResult().getType().getWidth());
+  auto resultWidth = literalWidth(getResult().getType());
   if (allLiteral && resultWidth &&
       (resultWidth->isNegative() || resultWidth->getActiveBits() > 64 ||
        resultWidth->getZExtValue() != total))
@@ -145,8 +151,8 @@ LogicalResult BitsExtractOp::verify() {
                                     getLow().getTree())))
     return failure();
   auto low = literalInteger(getLow());
-  auto inputWidth = literalInteger(getInput().getType().getWidth());
-  auto resultWidth = literalInteger(getResult().getType().getWidth());
+  auto inputWidth = literalWidth(getInput().getType());
+  auto resultWidth = literalWidth(getResult().getType());
   if (low && low->isNegative())
     return emitOpError() << "extract low bound must be nonnegative";
   if (low && inputWidth && resultWidth && low->getActiveBits() <= 64 &&
@@ -162,8 +168,8 @@ LogicalResult BitsExtractOp::verify() {
 LogicalResult BitsResizeOp::verify() {
   if (!isClosed(getMode(), {"trunc", "zext", "sext"}))
     return emitOpError() << "resize mode must be trunc, zext, or sext";
-  auto inputWidth = literalInteger(getInput().getType().getWidth());
-  auto resultWidth = literalInteger(getResult().getType().getWidth());
+  auto inputWidth = literalWidth(getInput().getType());
+  auto resultWidth = literalWidth(getResult().getType());
   if (!inputWidth || !resultWidth)
     return success();
   if ((getMode() == "trunc" && *resultWidth >= *inputWidth) ||

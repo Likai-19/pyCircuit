@@ -236,6 +236,12 @@ public:
     auto bits = dyn_cast<ac::BitsType>(value);
     if (!bits)
       return site->emitOpError() << "expected a Bits value";
+    if (auto literal = bits.getLiteralWidth()) {
+      uint64_t result;
+      if (literal.getCanonicalValue().getAsInteger(10, result) || result == 0)
+        return site->emitOpError() << "expected a positive 64-bit width";
+      return result;
+    }
     return unsignedInteger(bits.getWidth(), site);
   }
 

@@ -803,7 +803,7 @@ private:
       std::optional<bool> tupleCall = false);
   ac::StaticExprAttr literal(uint64_t value, const AstNode &node,
                              FlatSymbolRefAttr owner);
-  Type bits(unsigned width, const AstNode &node, FlatSymbolRefAttr owner);
+  Type bits(uint64_t width, const AstNode &node, FlatSymbolRefAttr owner);
   Type internalBits(unsigned width, const AstNode &node, FlatSymbolRefAttr owner);
   FailureOr<Value> constant(Type type, unsigned value, const AstNode &node,
                             OpBuilder &at, FlatSymbolRefAttr owner);
@@ -1260,21 +1260,22 @@ void Importer::remember(Value value, std::optional<ac::detail::ValueKind> kind,
     if (auto argument = dyn_cast<BlockArgument>(value))
       site = argument.getOwner()->getParentOp();
     ac::HardwareAnalysis analysis(*body);
-    if (bits && analysis.isStaticEvaluable(bits.getWidth(), {})) {
+    auto integer = bits ? bits.getLiteralWidth() : ac::MathIntAttr();
+    if (bits && !integer && analysis.isStaticEvaluable(bits.getWidth(), {})) {
       auto width = analysis.evaluateStatic(bits.getWidth(), {}, site);
-      auto integer = succeeded(width) ? dyn_cast<ac::MathIntAttr>(*width)
-                                      : ac::MathIntAttr();
-      if (integer) {
-        llvm::APSInt amount(integer.getCanonicalValue());
-        if (!amount.isNegative() && !amount.isZero() &&
-            amount.getActiveBits() <= std::numeric_limits<unsigned>::digits &&
-            amount.getZExtValue() < std::numeric_limits<unsigned>::max()) {
-          unsigned count = static_cast<unsigned>(amount.getZExtValue());
-          llvm::APInt upper(count + 1, 0);
-          upper.setBit(count);
-          interval = IntegerInterval{llvm::APSInt::getUnsigned(0),
-                                     llvm::APSInt(std::move(upper), true)};
-        }
+      if (succeeded(width))
+        integer = dyn_cast<ac::MathIntAttr>(*width);
+    }
+    if (integer) {
+      llvm::APSInt amount(integer.getCanonicalValue());
+      if (!amount.isNegative() && !amount.isZero() &&
+          amount.getActiveBits() <= std::numeric_limits<unsigned>::digits &&
+          amount.getZExtValue() < std::numeric_limits<unsigned>::max()) {
+        unsigned count = static_cast<unsigned>(amount.getZExtValue());
+        llvm::APInt upper(count + 1, 0);
+        upper.setBit(count);
+        interval = IntegerInterval{llvm::APSInt::getUnsigned(0),
+                                   llvm::APSInt(std::move(upper), true)};
       }
     }
   }
@@ -1490,13 +1491,7 @@ void Importer::refineSelectFacts(Value result, Value condition, Value yes,
   };
   auto literalWidth = [](Value value) -> std::optional<uint64_t> {
     auto type = dyn_cast<ac::BitsType>(value.getType());
-    auto tree = type ? type.getWidth().getTree() : DictionaryAttr();
-    auto kind = tree ? tree.getAs<StringAttr>("kind") : StringAttr();
-    if (!kind || kind.getValue() != "literal")
-      return std::nullopt;
-    auto literal = tree.getAs<DictionaryAttr>("value");
-    auto integer =
-        literal ? literal.getAs<ac::MathIntAttr>("value") : ac::MathIntAttr();
+    auto integer = type ? type.getLiteralWidth() : ac::MathIntAttr();
     if (!integer)
       return std::nullopt;
     llvm::APSInt width(integer.getCanonicalValue());
@@ -2625,12 +2620,37 @@ FailureOr<Type> Importer::portType(const AstNode &node,
             fixedBitsAliasWidth(binding->importedModule, binding->remote))
       return bits(*width, node, ownerSymbol);
   }
-  if (node.kind() == "Subscript" && intrinsic(node.child("value"), "bits")) {
-    auto width = staticExpr(node.child("slice"), ownerSymbol);
+  auto widthType = [&](const AstNode &widthNode) -> FailureOr<Type> {
+    if (structuredSource && widthNode.kind() == "Constant") {
+      auto value = dyn_cast_or_null<DictionaryAttr>(widthNode.get("value"));
+      auto spelling = value ? value.getAs<StringAttr>("integer") : StringAttr();
+      if (spelling) {
+        auto width = parseStaticInteger(b, spelling, error);
+        if (failed(width))
+          return failure();
+        return Type(ac::BitsType::get(b.getContext(), *width));
+      }
+    }
+    auto width = staticExpr(widthNode, ownerSymbol);
     if (failed(width))
       return failure();
+    if (structuredSource) {
+      ac::HardwareAnalysis analysis(*body);
+      if (analysis.isStaticEvaluable(*width, {})) {
+        auto evaluated =
+            analysis.evaluateStatic(*width, {}, body->getOperation());
+        if (failed(evaluated))
+          return failure();
+        auto integer = dyn_cast<ac::MathIntAttr>(*evaluated);
+        if (!integer)
+          return error() << "bits width must be a static Integer";
+        return Type(ac::BitsType::get(b.getContext(), integer));
+      }
+    }
     return Type(ac::BitsType::get(b.getContext(), *width));
-  }
+  };
+  if (node.kind() == "Subscript" && intrinsic(node.child("value"), "bits"))
+    return widthType(node.child("slice"));
   if (node.kind() == "Subscript" && intrinsic(node.child("value"), "table")) {
     auto tuple = node.child("slice");
     if (tuple.kind() != "Tuple" || tuple.array("elts").size() != 2)
@@ -2648,22 +2668,8 @@ FailureOr<Type> Importer::portType(const AstNode &node,
     return Type(ac::TableType::get(b.getContext(), b.getArrayAttr({*extent}),
                                    *element));
   }
-  if (node.kind() == "Name" && node.string("id") == "bool") {
-    auto one = parseStaticInteger(b, "1", error);
-    if (failed(one))
-      return failure();
-    DictionaryAttr value =
-        b.getDictionaryAttr({b.getNamedAttr("kind", b.getStringAttr("integer")),
-                             b.getNamedAttr("value", *one)});
-    auto width = ac::StaticExprAttr::get(
-        b.getContext(),
-        b.getDictionaryAttr(
-            {b.getNamedAttr("kind", b.getStringAttr("literal")),
-             b.getNamedAttr("value", value),
-             b.getNamedAttr("origin", sourceOccurrence(b, ownerSymbol, node)),
-             b.getNamedAttr("location", sourceSpan(b, source.path, node))}));
-    return Type(ac::BitsType::get(b.getContext(), width));
-  }
+  if (node.kind() == "Name" && node.string("id") == "bool")
+    return bits(1, node, ownerSymbol);
   if (node.kind() != "Subscript" || node.child("value").kind() != "Name" ||
       node.child("value").string("id") != "Annotated")
     return error() << "ports require bool or Annotated[int, range(1 << WIDTH)]";
@@ -2685,12 +2691,8 @@ FailureOr<Type> Importer::portType(const AstNode &node,
         dyn_cast_or_null<DictionaryAttr>(bound.child("left").get("value"));
     auto one = lhs ? lhs.getAs<StringAttr>("integer") : StringAttr();
     if (bound.child("left").kind() == "Constant" && one &&
-        one.getValue() == "1") {
-      auto width = staticExpr(bound.child("right"), ownerSymbol);
-      if (failed(width))
-        return failure();
-      return Type(ac::BitsType::get(b.getContext(), *width));
-    }
+        one.getValue() == "1")
+      return widthType(bound.child("right"));
   }
   // Every other spelling goes through the existing static evaluator. Infer
   // the exact width only from a closed mathematical value, never an AST recipe
@@ -3281,7 +3283,7 @@ FailureOr<Type> Importer::substitute(Type type, DictionaryAttr calleeAttrs,
     return Type(ac::TableType::get(b.getContext(), shape, *element));
   }
   auto bits = dyn_cast<ac::BitsType>(type);
-  if (!bits)
+  if (!bits || isa<ac::MathIntAttr>(bits.getWidthSpec()))
     return type;
   return Type(ac::BitsType::get(
       b.getContext(), cast<ac::StaticExprAttr>(substituteParameterAttribute(
@@ -3499,9 +3501,7 @@ FailureOr<Value> Importer::expression(
   };
   auto literalWidth = [&](Type type) {
     auto bits = dyn_cast<ac::BitsType>(type);
-    auto tag = bits ? bits.getWidth().getTree().getAs<StringAttr>("kind")
-                    : StringAttr();
-    return tag && tag.getValue() == "literal";
+    return bits && bits.getLiteralWidth();
   };
   auto provenStatic =
       [&](const AstNode &candidate) -> std::optional<llvm::APSInt> {
@@ -3590,16 +3590,19 @@ FailureOr<Value> Importer::expression(
       type = *expected;
     if (expected && known && !known->isNegative()) {
       auto hint = cast<ac::BitsType>(*expected);
-      if (!analysis.isStaticEvaluable(hint.getWidth(), {})) {
+      auto width = hint.getLiteralWidth();
+      if (!width && !analysis.isStaticEvaluable(hint.getWidth(), {})) {
         // An unresolved parameter remains contextual; its default is not a
         // proof for all bindings. Mathematical consumers require later proof.
         type = *expected;
       } else {
-        auto resolved = analysis.evaluateStatic(
-            hint.getWidth(), {}, at.getInsertionBlock()->getParentOp());
-        if (failed(resolved))
-          return failure();
-        auto width = dyn_cast<ac::MathIntAttr>(*resolved);
+        if (!width) {
+          auto resolved = analysis.evaluateStatic(
+              hint.getWidth(), {}, at.getInsertionBlock()->getParentOp());
+          if (failed(resolved))
+            return failure();
+          width = dyn_cast<ac::MathIntAttr>(*resolved);
+        }
         if (!width)
           return error() << "integer literal hint requires an integer width";
         llvm::APSInt amount(width.getCanonicalValue());
@@ -3624,10 +3627,7 @@ FailureOr<Value> Importer::expression(
              << "static integer width is unproved without concrete bindings";
     if (known && known->isNegative()) {
       auto width = llvm::APSInt(cast<ac::BitsType>(type)
-                                    .getWidth()
-                                    .getTree()
-                                    .getAs<DictionaryAttr>("value")
-                                    .getAs<ac::MathIntAttr>("value")
+                                    .getLiteralWidth()
                                     .getCanonicalValue())
                        .getZExtValue();
       auto encoded =
@@ -4265,8 +4265,7 @@ FailureOr<Type> Importer::expressionType(const AstNode &node,
         enumeration, body->getOperation());
     if (failed(definition))
       return failure();
-    return Type(ac::BitsType::get(
-        b.getContext(), literal(definition->width, node, ownerSymbol)));
+    return bits(definition->width, node, ownerSymbol);
   }
   if (node.kind() == "Call") {
     TableQueryCharge fee;

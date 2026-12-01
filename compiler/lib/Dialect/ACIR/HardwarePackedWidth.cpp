@@ -107,7 +107,8 @@ bool evaluableWidth(Type type, const HardwareBindings &bindings,
            evaluableWidth(found->second, bindings, active, resolver);
   }
   if (auto bits = dyn_cast<BitsType>(type))
-    return evaluable(substitute(bits.getWidth(), bindings), bindings, active,
+    return bits.getLiteralWidth() ||
+           evaluable(substitute(bits.getWidthSpec(), bindings), bindings, active,
                      resolver);
   if (auto table = dyn_cast<TableType>(type))
     return evaluable(substitute(table.getShape(), bindings), bindings, active,
@@ -221,10 +222,14 @@ LogicalResult visitPackedLayout(const PackedWidthResolver &resolver, Type type,
 
   uint64_t width;
   if (auto bits = dyn_cast<BitsType>(type)) {
-    auto value = resolver.evaluateStatic(bits.getWidth(), bindings, site);
-    if (failed(value))
-      return failure();
-    auto naturalWidth = naturalHardwareStatic(*value, site, true);
+    Attribute value = bits.getLiteralWidth();
+    if (!value) {
+      auto evaluated = resolver.evaluateStatic(bits.getWidth(), bindings, site);
+      if (failed(evaluated))
+        return failure();
+      value = *evaluated;
+    }
+    auto naturalWidth = naturalHardwareStatic(value, site, true);
     if (failed(naturalWidth))
       return failure();
     width = *naturalWidth;
@@ -489,6 +494,11 @@ FailureOr<Type> resolveHardwareType(const PackedWidthResolver &resolver,
     return type;
   }
   if (auto bits = dyn_cast<BitsType>(type)) {
+    if (auto integer = bits.getLiteralWidth()) {
+      if (failed(naturalHardwareStatic(integer, site, true)))
+        return failure();
+      return type;
+    }
     auto width = cast<StaticExprAttr>(substitute(bits.getWidth(), bindings));
     if (hardwareStaticEvaluable(width, bindings, resolver)) {
       auto value = resolver.evaluateStatic(width, bindings, site);

@@ -319,7 +319,9 @@ if (node.kind() == "Subscript") {
     ac::HardwareAnalysis analysis(*body);
     // A symbolic slice still has fixed-bit authority. Range/value facts need
     // concrete widths and remain absent until actual binding proves them.
-    if (!analysis.isStaticEvaluable(cast<ac::BitsType>(shape->type).getWidth(), {}) ||
+    auto type = cast<ac::BitsType>(shape->type);
+    if ((!type.getLiteralWidth() &&
+         !analysis.isStaticEvaluable(type.getWidth(), {})) ||
         !analysis.isStaticEvaluable(shape->low, {})) {
       remember(result, std::nullopt);
       fixedValues.insert(result);

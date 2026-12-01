@@ -205,6 +205,13 @@ DictionaryAttr exportOccurrence(StringAttr symbol, ArrayAttr exports,
 
 void stripStructuredProvenance(ModuleOp module) {
   AttrTypeReplacer replacer;
+  replacer.addReplacement([](ac::BitsType bits) -> std::optional<Type> {
+    // Old structured units may still have sourced widths in their signatures.
+    if (!isa<ac::MathIntAttr>(bits.getWidthSpec()))
+      if (auto literal = bits.getLiteralWidth())
+        return ac::BitsType::get(bits.getContext(), literal);
+    return std::nullopt;
+  });
   replacer.addReplacement([](DictionaryAttr dictionary)
                              -> std::optional<Attribute> {
     SmallVector<NamedAttribute> fields;

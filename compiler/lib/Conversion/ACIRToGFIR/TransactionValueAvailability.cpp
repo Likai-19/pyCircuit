@@ -302,20 +302,21 @@ class ValueAvailabilityMaterializer {
     if (failed(budget.debit(24, site)))
       return failure();
     Builder b(site->getContext());
+    auto widthValue = ac::MathIntAttr::get(
+        site->getContext(), llvm::APSInt::getUnsigned(width));
+    auto bitWidth =
+        dyn_cast<ac::StaticExprAttr>(cast<ac::BitsType>(bit).getWidthSpec());
+    auto location = bitWidth ? bitWidth.getTree().get("location") : Attribute();
+    if (!location)
+      return Type(ac::BitsType::get(site->getContext(), widthValue));
     auto expression = b.getDictionaryAttr(
         {b.getNamedAttr("kind", b.getStringAttr("literal")),
          b.getNamedAttr(
              "value", b.getDictionaryAttr(
                           {b.getNamedAttr("kind", b.getStringAttr("integer")),
-                           b.getNamedAttr(
-                               "value", ac::MathIntAttr::get(
-                                            site->getContext(),
-                                            llvm::APSInt(llvm::APInt(64, width),
-                                                         true)))})),
+                           b.getNamedAttr("value", widthValue)})),
          b.getNamedAttr("origin", origin),
-         b.getNamedAttr(
-             "location",
-             cast<ac::BitsType>(bit).getWidth().getTree().get("location"))});
+         b.getNamedAttr("location", location)});
     return Type(ac::BitsType::get(
         site->getContext(),
         ac::StaticExprAttr::get(site->getContext(), expression)));

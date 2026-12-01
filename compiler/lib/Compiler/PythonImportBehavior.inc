@@ -141,7 +141,8 @@ LogicalResult Importer::matchStatement(const AstNode &statement, OpBuilder &at,
     return diagnostic()
            << "match signed or mathematical Integer selectors are unsupported";
   ac::HardwareAnalysis analysis(*body);
-  if (scalar && !analysis.isStaticEvaluable(scalar.getWidth(), {}))
+  if (scalar && !scalar.getLiteralWidth() &&
+      !analysis.isStaticEvaluable(scalar.getWidth(), {}))
     return diagnostic() << "match selector requires a closed positive width";
   auto width = analysis.getPackedWidth(subject->getType(), {},
                                        at.getInsertionBlock()->getParentOp());
