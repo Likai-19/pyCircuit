@@ -1270,9 +1270,23 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               callable.resultContracts.size() != 1)
             return error() << "the initial SAC Rule slice supports zero or one "
                               "declared result";
-          auto value = lowerBoundExpression(
-              valueNode, BindingBoundary{callable.resultContracts.front(), true},
-              inside, decl.symbol, values, instances);
+          auto value = [&]() -> FailureOr<Value> {
+            if (valueNode.kind() == "Call") {
+              auto invocation = methodCall(valueNode, inside, values);
+              if (failed(invocation))
+                return failure();
+              if (invocation->has_value()) {
+                if (invocation->value().size() != 1)
+                  return error()
+                         << "a returned Method call requires one result";
+                return invocation->value().front();
+              }
+            }
+            return lowerBoundExpression(
+                valueNode,
+                BindingBoundary{callable.resultContracts.front(), true},
+                inside, decl.symbol, values, instances);
+          }();
           if (failed(value))
             return failure();
           auto exact = exactType(*value, callable.results.front(), valueNode,
