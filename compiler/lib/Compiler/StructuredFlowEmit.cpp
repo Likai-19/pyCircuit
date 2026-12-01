@@ -694,7 +694,7 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
     return success();
   }
   if (auto call = dyn_cast<gfir::CallOp>(op); call && !rule && !method &&
-      !helper && call.getInterfaceAttr() &&
+      !helper && call.getInterfaceAttr() && !call.getSelfAttr() &&
       isa<ac::QueueType>(call.getReceiver().getType())) {
     StringRef interface = call.getInterfaceAttr().getValue();
     if (interface != "status")
@@ -728,8 +728,10 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
     if (!call.getInterfaceAttr())
       return call.emitOpError() << "module evaluation is only valid in the graph";
     // A queue receiver inside an ordered body stages its transfer; the
-    // transfer itself lands when the module commits the cycle.
-    if (isa<ac::QueueType>(call.getReceiver().getType())) {
+    // transfer itself lands when the module commits the cycle. A self call
+    // has no receiver.
+    if (!call.getSelfAttr() &&
+        isa<ac::QueueType>(call.getReceiver().getType())) {
       StringRef queueInterface = call.getInterfaceAttr().getValue();
       Value queueReceiver = call.getReceiver();
       while (auto argument = dyn_cast<BlockArgument>(queueReceiver)) {
@@ -1677,7 +1679,8 @@ LogicalResult StructuredEmitter::collectTransactionCells(
       }
       // A queue access stages its own transfer; the queue commits it on the
       // same edge and contributes no transaction cell here.
-      if (isa<ac::QueueType>(call.getReceiver().getType()))
+      if (!call.getSelfAttr() &&
+          isa<ac::QueueType>(call.getReceiver().getType()))
         continue;
       DefinitionFacts *target = &owner;
       std::string receiver = object.str();

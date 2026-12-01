@@ -626,6 +626,15 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           return error() << "a Rule with several results cannot be one "
                             "element of a tuple module return";
         value = results->front();
+      } else if (moduleCall(element)) {
+        // A child evaluation whose single output is this Module's output.
+        auto call = structuredModuleCall(element, values);
+        if (failed(call))
+          return failure();
+        if (call->size() != 2)
+          return error() << "a returned module call requires exactly one "
+                            "output";
+        value = (*call)[1];
       } else {
         value = expression(element, at, decl.symbol, values, instances,
                            output.type);
@@ -1158,6 +1167,65 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       auto methodCall = [&](const AstNode &call, OpBuilder &callAt,
                             llvm::StringMap<Value> &callValues)
           -> FailureOr<std::optional<SmallVector<Value>>> {
+        // A bare call of one of this Module's own Methods is sac.call self.
+        // A local of the same name shadows the Method.
+        if (call.kind() == "Call" && call.child("func").kind() == "Name" &&
+            !callValues.contains(call.child("func").string("id"))) {
+          StringRef methodName = call.child("func").string("id");
+          auto &own = sourceMethods[decl.node.string("name")];
+          auto method = own.find(methodName);
+          if (method != own.end()) {
+            const SourceCallableDecl &callee = method->second;
+            size_t argCount = call.array("args").size();
+            if (argCount != callee.inputs.size() ||
+                !call.array("keywords").empty())
+              return error() << "Method '" << methodName
+                             << "' takes its positional arguments only";
+            SmallVector<Type> inputTypes;
+            for (const Port &input : callee.inputs)
+              inputTypes.push_back(input.type);
+            SmallVector<Value> actuals;
+            for (size_t index = 0; index < argCount; ++index) {
+              AstNode actualNode = call.item("args", index);
+              auto value = expression(actualNode, callAt, decl.symbol,
+                                      callValues, instances, inputTypes[index]);
+              if (failed(value))
+                return failure();
+              auto converted = exactType(*value, inputTypes[index], actualNode,
+                                          callAt);
+              if (failed(converted))
+                return failure();
+              actuals.push_back(*converted);
+            }
+            FunctionType callType =
+                FunctionType::get(b.getContext(), inputTypes, callee.results);
+            Operation *invocation = createOp(
+                callAt, call.location(b.getContext(), source.path),
+                "sac.call", actuals, callee.results,
+                {callAt.getNamedAttr("self", callAt.getUnitAttr()),
+                 callAt.getNamedAttr("interface",
+                                     callAt.getStringAttr(methodName)),
+                 callAt.getNamedAttr("function_type", TypeAttr::get(callType)),
+                 callAt.getNamedAttr(
+                     "operandSegmentSizes",
+                     b.getDenseI32ArrayAttr(
+                         {0, static_cast<int32_t>(argCount)}))},
+                0);
+            // Results keep their declared contracts so later boundaries
+            // accept them, like a module's outputs.
+            for (auto [result, contract] : llvm::zip(
+                     invocation->getResults(), callee.resultContracts)) {
+              if (result.getType() != contract.type)
+                continue;
+              remember(result, contract.sourceKind);
+              if (contract.fixedBits)
+                fixedValues.insert(result);
+            }
+            return std::optional<SmallVector<Value>>(
+                llvm::map_to_vector(invocation->getResults(),
+                                    [](Value value) { return value; }));
+          }
+        }
         if (call.kind() != "Call" ||
             call.child("func").kind() != "Attribute" ||
             call.child("func").child("value").kind() != "Name")
