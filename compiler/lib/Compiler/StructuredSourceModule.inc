@@ -849,6 +849,148 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               [&] { activeSourceEffects = previousEffects; });
 
           // Simplified ordered-body processor for template rules.
+          // The template's if runs both arms in program order; assigned
+          // locals become the arm results, and a nested if recurses.
+          std::function<LogicalResult(const AstNode &, OpBuilder &,
+                                      llvm::StringMap<Value> &)>
+              lowerTemplateIf = [&](const AstNode &ifStatement,
+                                    OpBuilder &ifAt,
+                                    llvm::StringMap<Value> &ifValues)
+              -> LogicalResult {
+            auto guardValue = expression(ifStatement.child("test"), ifAt,
+                                          decl.symbol, ifValues, instances);
+            if (failed(guardValue))
+              return failure();
+            auto guard = predicateView(*guardValue,
+                                       ifStatement.child("test"), decl.symbol);
+            if (failed(guard))
+              return failure();
+            Location ifLoc = ifStatement.location(b.getContext(), source.path);
+            Operation *ifBranch =
+                createOp(ifAt, ifLoc, "sac.if", {guard->value}, {}, {}, 2);
+            ifBranch->getRegion(0).push_back(new Block());
+            ifBranch->getRegion(1).push_back(new Block());
+            auto lowerArm = [&](Region &region, StringRef field,
+                                llvm::StringMap<Value> &armValues)
+                -> LogicalResult {
+              OpBuilder armAt = OpBuilder::atBlockEnd(&region.front());
+              for (size_t k = 0; k < ifStatement.array(field).size(); ++k) {
+                AstNode armStmt = ifStatement.item(field, k);
+                if (armStmt.kind() == "Pass" || docstring(armStmt))
+                  continue;
+                if (armStmt.kind() == "If") {
+                  if (failed(lowerTemplateIf(armStmt, armAt, armValues)))
+                    return failure();
+                  continue;
+                }
+                if (armStmt.kind() != "Assign" ||
+                    armStmt.array("targets").size() != 1 ||
+                    armStmt.item("targets", 0).kind() != "Name" ||
+                    !armStmt.child("value"))
+                  return error() << "template if arms support ordinary "
+                                  "Name assignments only";
+                StringRef armName = armStmt.item("targets", 0).string("id");
+                AstNode armRhs = armStmt.child("value");
+                if (templateStates.contains(armName)) {
+                  auto converted = lowerBoundExpression(
+                      armRhs, ownerBoundary(templateStates.lookup(armName)),
+                      armAt, decl.symbol, armValues, instances);
+                  if (failed(converted))
+                    return failure();
+                  auto exact = exactType(
+                      *converted,
+                      ownerBoundary(templateStates.lookup(armName))
+                          .contract()
+                          .type,
+                      armRhs, armAt);
+                  if (failed(exact))
+                    return failure();
+                  createOp(armAt, armStmt.location(b.getContext(), source.path),
+                           "sac.store",
+                           {armValues.lookup(armName), *exact}, {}, {});
+                  continue;
+                }
+                auto value = expression(armRhs, armAt, decl.symbol, armValues,
+                                        instances);
+                if (failed(value))
+                  return failure();
+                armValues[armName] = *value;
+              }
+              return success();
+            };
+            llvm::StringMap<Value> yesValues(ifValues);
+            llvm::StringMap<Value> noValues(ifValues);
+            if (failed(lowerArm(ifBranch->getRegion(0), "body", yesValues)))
+              return failure();
+            if (failed(lowerArm(ifBranch->getRegion(1), "orelse", noValues)))
+              return failure();
+            SmallVector<StringRef> merged;
+            for (const auto &entry : yesValues) {
+              StringRef name = entry.first();
+              Value incoming = ifValues.lookup(name);
+              auto opposite = noValues.find(name);
+              if (opposite == noValues.end())
+                continue;
+              if (entry.second == incoming && opposite->second == incoming)
+                continue;
+              if (entry.second == opposite->second)
+                continue;
+              if (entry.second.getType() != opposite->second.getType())
+                return error() << "template if branch local '" << name
+                               << "' changes its hardware type";
+              merged.push_back(name);
+            }
+            llvm::sort(merged);
+            SmallVector<Value> trueValues, falseValues;
+            SmallVector<Type> resultTypes;
+            for (StringRef name : merged) {
+              trueValues.push_back(yesValues.lookup(name));
+              falseValues.push_back(noValues.lookup(name));
+              resultTypes.push_back(yesValues.lookup(name).getType());
+            }
+            // One authoritative arm makes the other pass the same boundary,
+            // so the join is authoritative like either arm.
+            for (auto [index, name] : llvm::enumerate(merged)) {
+              Value &yes = trueValues[index], &no = falseValues[index];
+              bool yesFixed = fixedValues.contains(yes);
+              if (yesFixed == fixedValues.contains(no))
+                continue;
+              OpBuilder armAt = OpBuilder::atBlockEnd(
+                  &ifBranch->getRegion(yesFixed ? 1 : 0).front());
+              Value &arm = yesFixed ? no : yes;
+              auto fixed = unsignedBoundary(arm, arm.getType(), ifStatement,
+                                            armAt, decl.symbol);
+              if (failed(fixed))
+                return failure();
+              arm = *fixed;
+            }
+            {
+              OpBuilder thenAt = OpBuilder::atBlockEnd(
+                  &ifBranch->getRegion(0).front());
+              OpBuilder elseAt = OpBuilder::atBlockEnd(
+                  &ifBranch->getRegion(1).front());
+              createOp(thenAt, ifLoc, "sac.yield", trueValues, {}, {});
+              createOp(elseAt, ifLoc, "sac.yield", falseValues, {}, {});
+            }
+            OperationState complete(ifLoc, "sac.if");
+            complete.addOperands(guard->value);
+            complete.addTypes(resultTypes);
+            complete.addRegion()->takeBody(ifBranch->getRegion(0));
+            complete.addRegion()->takeBody(ifBranch->getRegion(1));
+            Operation *done = ifAt.create(complete);
+            ifBranch->erase();
+            for (auto [index, name] : llvm::enumerate(merged)) {
+              Value joined = done->getResult(index);
+              Value yes = trueValues[index], no = falseValues[index];
+              auto kind = valueInfo(yes).sourceKind;
+              if (fixedValues.contains(yes) && fixedValues.contains(no))
+                fixedValues.insert(joined);
+              else if (kind && valueInfo(no).sourceKind == kind)
+                remember(joined, kind);
+              ifValues[name] = joined;
+            }
+            return success();
+          };
           std::function<LogicalResult(const AstNode &, OpBuilder &,
                                       llvm::StringMap<Value> &,
                                       llvm::StringSet<>)>
@@ -864,119 +1006,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               if (bodyStatement.kind() == "Return")
                 break;  // template results are not yet supported
               if (bodyStatement.kind() == "If") {
-                auto guardValue = expression(
-                    bodyStatement.child("test"), bodyAt, decl.symbol,
-                    bodyValues, instances);
-                if (failed(guardValue))
+                if (failed(lowerTemplateIf(bodyStatement, bodyAt, bodyValues)))
                   return failure();
-                auto guard = predicateView(
-                    *guardValue, bodyStatement.child("test"), decl.symbol);
-                if (failed(guard))
-                  return failure();
-                Location ifLoc =
-                    bodyStatement.location(b.getContext(), source.path);
-                Operation *ifBranch =
-                    createOp(bodyAt, ifLoc, "sac.if", {guard->value}, {}, {},
-                             2);
-                ifBranch->getRegion(0).push_back(new Block());
-                ifBranch->getRegion(1).push_back(new Block());
-                auto lowerArm = [&](Region &region, StringRef field,
-                                    llvm::StringMap<Value> &armValues)
-                    -> LogicalResult {
-                  OpBuilder armAt = OpBuilder::atBlockEnd(&region.front());
-                  for (size_t k = 0;
-                       k < bodyStatement.array(field).size(); ++k) {
-                    AstNode armStmt = bodyStatement.item(field, k);
-                    if (armStmt.kind() == "Pass" || docstring(armStmt))
-                      continue;
-                    if (armStmt.kind() != "Assign" ||
-                        armStmt.array("targets").size() != 1 ||
-                        armStmt.item("targets", 0).kind() != "Name" ||
-                        !armStmt.child("value"))
-                      return error() << "template if arms support ordinary "
-                                        "Name assignments only";
-                    StringRef armName =
-                        armStmt.item("targets", 0).string("id");
-                    AstNode armRhs = armStmt.child("value");
-                    if (templateStates.contains(armName)) {
-                      auto converted = lowerBoundExpression(
-                          armRhs,
-                          ownerBoundary(templateStates.lookup(armName)),
-                          armAt, decl.symbol, armValues, instances);
-                      if (failed(converted))
-                        return failure();
-                      auto exact = exactType(
-                          *converted,
-                          ownerBoundary(templateStates.lookup(armName))
-                              .contract()
-                              .type,
-                          armRhs, armAt);
-                      if (failed(exact))
-                        return failure();
-                      createOp(armAt,
-                               armStmt.location(b.getContext(), source.path),
-                               "sac.store",
-                               {armValues.lookup(armName), *exact}, {}, {});
-                      continue;
-                    }
-                    auto value = expression(armRhs, armAt, decl.symbol,
-                                            armValues, instances);
-                    if (failed(value))
-                      return failure();
-                    armValues[armName] = *value;
-                  }
-                  return success();
-                };
-                llvm::StringMap<Value> yesValues(bodyValues);
-                llvm::StringMap<Value> noValues(bodyValues);
-                if (failed(lowerArm(ifBranch->getRegion(0), "body",
-                                    yesValues)))
-                  return failure();
-                if (failed(lowerArm(ifBranch->getRegion(1), "orelse",
-                                    noValues)))
-                  return failure();
-                SmallVector<StringRef> merged;
-                for (const auto &entry : yesValues) {
-                  StringRef name = entry.first();
-                  Value incoming = bodyValues.lookup(name);
-                  auto opposite = noValues.find(name);
-                  if (opposite == noValues.end())
-                    continue;
-                  if (entry.second == incoming &&
-                      opposite->second == incoming)
-                    continue;
-                  if (entry.second == opposite->second)
-                    continue;
-                  if (entry.second.getType() != opposite->second.getType())
-                    return error() << "template if branch local '" << name
-                                   << "' changes its hardware type";
-                  merged.push_back(name);
-                }
-                llvm::sort(merged);
-                SmallVector<Value> trueValues, falseValues;
-                SmallVector<Type> resultTypes;
-                for (StringRef name : merged) {
-                  trueValues.push_back(yesValues.lookup(name));
-                  falseValues.push_back(noValues.lookup(name));
-                  resultTypes.push_back(yesValues.lookup(name).getType());
-                }
-                {
-                  OpBuilder thenAt = OpBuilder::atBlockEnd(
-                      &ifBranch->getRegion(0).front());
-                  OpBuilder elseAt = OpBuilder::atBlockEnd(
-                      &ifBranch->getRegion(1).front());
-                  createOp(thenAt, ifLoc, "sac.yield", trueValues, {}, {});
-                  createOp(elseAt, ifLoc, "sac.yield", falseValues, {}, {});
-                }
-                OperationState complete(ifLoc, "sac.if");
-                complete.addOperands(guard->value);
-                complete.addTypes(resultTypes);
-                complete.addRegion()->takeBody(ifBranch->getRegion(0));
-                complete.addRegion()->takeBody(ifBranch->getRegion(1));
-                Operation *done = bodyAt.create(complete);
-                ifBranch->erase();
-                for (auto [index, name] : llvm::enumerate(merged))
-                  bodyValues[name] = done->getResult(index);
                 continue;
               }
               if (bodyStatement.kind() != "Assign" ||
