@@ -65,7 +65,7 @@ FlowEmitContext::number(StringRef decimal, Operation *site) const {
 }
 
 FailureOr<llvm::APInt>
-FlowEmitContext::integer(ac::StaticExprAttr expression,
+FlowEmitContext::integer(Attribute expression,
                          Operation *site) const {
   ac::HardwareBindings bindings;
   auto value = analysis.evaluateStatic(expression, bindings, site);
@@ -78,7 +78,7 @@ FlowEmitContext::integer(ac::StaticExprAttr expression,
 }
 
 FailureOr<uint64_t>
-FlowEmitContext::unsignedInteger(ac::StaticExprAttr expression,
+FlowEmitContext::unsignedInteger(Attribute expression,
                                  Operation *site) const {
   auto value = integer(expression, site);
   if (failed(value))
@@ -94,7 +94,7 @@ FailureOr<std::string> FlowEmitContext::width(mlir::Type bits,
   auto type = dyn_cast<ac::BitsType>(bits);
   if (!type)
     return site->emitOpError() << "flow target expected a Bits value";
-  auto value = unsignedInteger(type.getWidth(), site);
+  auto value = unsignedInteger(type.getWidthSpec(), site);
   if (failed(value))
     return failure();
   if (*value == 0 || *value > std::numeric_limits<unsigned>::max())

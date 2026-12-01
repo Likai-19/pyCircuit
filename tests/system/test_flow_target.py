@@ -172,11 +172,10 @@ def test_structured_flow_publishes_compact_ir_and_preserves_checks(tmp_path: Pat
     assert any(unit.name.endswith(".interface.sac") for unit in units)
     assert any(not unit.name.endswith(".interface.sac") for unit in units)
     provenance = re.compile(r"\b(?:location|origin)\s*=|\bloc\(")
-    artifacts = [*units, build / "structured/design.gfir.mlir"]
-    texts = {artifact: artifact.read_text() for artifact in artifacts}
-    assert any("#ac.static_expr" in text for text in texts.values())
-    for artifact, text in texts.items():
-        assert not provenance.search(text), artifact
+    design = build / "structured/design.gfir.mlir"
+    assert '"ac.bits.constant"() <{value = #ac.math_int<' in design.read_text()
+    for artifact in [*units, design]:
+        assert not provenance.search(artifact.read_text()), artifact
 
 
 def test_flow_reports_the_first_of_simultaneous_failures_like_hardware(

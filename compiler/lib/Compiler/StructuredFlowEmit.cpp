@@ -259,7 +259,7 @@ public:
     return result;
   }
 
-  FailureOr<llvm::APInt> integer(ac::StaticExprAttr expression,
+  FailureOr<llvm::APInt> integer(Attribute expression,
                                  Operation *site) {
     auto evaluated = analysis.evaluateStatic(expression, {}, site);
     if (failed(evaluated))

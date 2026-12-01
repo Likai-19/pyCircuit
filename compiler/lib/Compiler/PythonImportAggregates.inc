@@ -166,21 +166,39 @@ bool Importer::hasDecorator(const AstNode &node, StringRef name) const {
 
 ac::StaticExprAttr Importer::literal(uint64_t value, const AstNode &node,
                                      FlatSymbolRefAttr symbol) {
+  return literal(
+      ac::MathIntAttr::get(b.getContext(), llvm::APSInt::getUnsigned(value)),
+      node, symbol);
+}
+ac::StaticExprAttr Importer::literal(ac::MathIntAttr value, const AstNode &node,
+                                     FlatSymbolRefAttr symbol) {
   return ac::StaticExprAttr::get(
       b.getContext(),
       b.getDictionaryAttr(
           {b.getNamedAttr("kind", b.getStringAttr("literal")),
            b.getNamedAttr(
-               "value",
-               b.getDictionaryAttr(
-                   {b.getNamedAttr("kind", b.getStringAttr("integer")),
-                    b.getNamedAttr("value",
-                                   ac::MathIntAttr::get(
-                                       b.getContext(),
-                                       llvm::APSInt::getUnsigned(value)))})),
+               "value", b.getDictionaryAttr(
+                            {b.getNamedAttr("kind", b.getStringAttr("integer")),
+                             b.getNamedAttr("value", value)})),
            b.getNamedAttr("origin", sourceOccurrence(b, symbol, node)),
            b.getNamedAttr("location", sourceSpan(b, source.path, node))}));
 }
+
+Attribute Importer::bitsConstantLiteral(ac::MathIntAttr value,
+                                       const AstNode &node,
+                                       FlatSymbolRefAttr symbol) {
+  if (structuredSource)
+    return value;
+  return literal(value, node, symbol);
+}
+
+Attribute Importer::bitsConstantLiteral(uint64_t value, const AstNode &node,
+                                        FlatSymbolRefAttr symbol) {
+  return bitsConstantLiteral(
+      ac::MathIntAttr::get(b.getContext(), llvm::APSInt::getUnsigned(value)),
+      node, symbol);
+}
+
 Type Importer::bits(uint64_t width, const AstNode &node,
                     FlatSymbolRefAttr symbol) {
   if (structuredSource)
@@ -341,7 +359,8 @@ Importer::lowerFixedMasks(uint64_t width, const AstNode &node, OpBuilder &at,
   auto constant = [&](uint64_t value) -> Value {
     return createOp(at, loc, ac::BitsConstantOp::getOperationName(), {},
                     TypeRange{workingType},
-                    {at.getNamedAttr("value", literal(value, node, symbol))})
+                    {at.getNamedAttr("value",
+                                     bitsConstantLiteral(value, node, symbol))})
         ->getResult(0);
   };
   auto binary = [&](StringRef opcode, Value lhs, Value rhs) -> Value {
@@ -379,7 +398,8 @@ Value Importer::lowerPopcountValue(Value input, const FixedCountShape &shape,
   auto constant = [&](uint64_t value) -> Value {
     return createOp(at, loc, ac::BitsConstantOp::getOperationName(), {},
                     TypeRange{workingType},
-                    {at.getNamedAttr("value", literal(value, node, symbol))})
+                    {at.getNamedAttr("value",
+                                     bitsConstantLiteral(value, node, symbol))})
         ->getResult(0);
   };
   auto binary = [&](StringRef opcode, Value lhs, Value rhs) -> Value {
@@ -424,7 +444,8 @@ FailureOr<Value> Importer::lowerFixedCount(Value input, const AstNode &node,
   auto constant = [&](uint64_t value, Type resultType) -> Value {
     return createOp(at, loc, ac::BitsConstantOp::getOperationName(), {},
                     TypeRange{resultType},
-                    {at.getNamedAttr("value", literal(value, node, symbol))})
+                    {at.getNamedAttr("value",
+                                     bitsConstantLiteral(value, node, symbol))})
         ->getResult(0);
   };
   auto unaryNot = [&](Value value) -> Value {
@@ -552,7 +573,8 @@ Importer::lowerFixedEncodingValue(Value input, const FixedCountShape &shape,
   auto constant = [&](uint64_t value, Type resultType) -> Value {
     return createOp(at, loc, ac::BitsConstantOp::getOperationName(), {},
                     TypeRange{resultType},
-                    {at.getNamedAttr("value", literal(value, node, symbol))})
+                    {at.getNamedAttr("value",
+                                     bitsConstantLiteral(value, node, symbol))})
         ->getResult(0);
   };
   auto unaryNot = [&](Value value) -> Value {
@@ -852,7 +874,8 @@ FailureOr<Value> Importer::constant(Type type, unsigned value,
     auto result =
         createOp(at, loc, ac::BitsConstantOp::getOperationName(), {},
                  TypeRange{type},
-                 {at.getNamedAttr("value", literal(value, node, symbol))})
+                 {at.getNamedAttr("value",
+                                  bitsConstantLiteral(value, node, symbol))})
             ->getResult(0);
     fixedValues.insert(result);
     return result;
@@ -1190,11 +1213,13 @@ FailureOr<Value> Importer::unsignedBoundary(Value value, Type target,
         ((!targetBits.getLiteralWidth() &&
           !analysis.isStaticEvaluable(targetBits.getWidth(), lexical)) ||
          !analysis.isStaticEvaluable(constant.getValue(), lexical));
-    if (contextualStaticConstant &&
-        (failed(ac::StaticExprAttr::verify([&] { return constant.emitOpError(); },
-                                           constant.getValue().getTree())) ||
-         failed(ac::detail::verifyHardwareAttributeScope(constant.getValue(), lexical.owner))))
-      return failure();
+    if (contextualStaticConstant)
+      if (auto expression = dyn_cast<ac::StaticExprAttr>(constant.getValue()))
+        if (failed(ac::StaticExprAttr::verify(
+                [&] { return constant.emitOpError(); }, expression.getTree())) ||
+            failed(ac::detail::verifyHardwareAttributeScope(expression,
+                                                             lexical.owner)))
+          return failure();
     if (!contextualStaticConstant) {
       if (*equivalent &&
           !ac::areEquivalentHardwareTypes(value.getType(), target)) {

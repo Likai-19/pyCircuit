@@ -13,16 +13,9 @@ using namespace mlir;
 namespace acir::ac {
 namespace {
 
-std::optional<llvm::APSInt> literalInteger(StaticExprAttr expression) {
-  if (!expression)
-    return std::nullopt;
-  DictionaryAttr tree = expression.getTree();
-  auto kind = tree ? tree.getAs<StringAttr>("kind") : StringAttr();
-  auto value = tree ? tree.getAs<DictionaryAttr>("value") : DictionaryAttr();
-  auto valueKind = value ? value.getAs<StringAttr>("kind") : StringAttr();
-  auto integer = value ? value.getAs<MathIntAttr>("value") : MathIntAttr();
-  if (!kind || kind.getValue() != "literal" || !valueKind ||
-      valueKind.getValue() != "integer" || !integer)
+std::optional<llvm::APSInt> literalInteger(Attribute value) {
+  auto integer = directBitsConstantInteger(value);
+  if (!integer)
     return std::nullopt;
   return llvm::APSInt(integer.getCanonicalValue());
 }
@@ -53,10 +46,28 @@ LogicalResult requireOneBit(BitsType type, Operation *operation,
 // Verify bodies below this point come from the pre-split ACIRBitsOps.cpp
 // (recreated in full, calling the local helpers above).
 
+MathIntAttr directBitsConstantInteger(Attribute value) {
+  if (auto integer = dyn_cast_or_null<MathIntAttr>(value))
+    return integer;
+  auto expression = dyn_cast_or_null<StaticExprAttr>(value);
+  if (!expression)
+    return {};
+  auto tree = expression.getTree();
+  auto kind = tree.getAs<StringAttr>("kind");
+  if (!kind || kind.getValue() != "literal")
+    return {};
+  auto literal = tree.getAs<DictionaryAttr>("value");
+  auto literalKind = literal ? literal.getAs<StringAttr>("kind") : StringAttr();
+  return literalKind && literalKind.getValue() == "integer"
+             ? literal.getAs<MathIntAttr>("value")
+             : MathIntAttr();
+}
+
 LogicalResult BitsConstantOp::verify() {
-  if (failed(StaticExprAttr::verify([&] { return emitOpError(); },
-                                    getValue().getTree())))
-    return failure();
+  if (auto expression = dyn_cast<StaticExprAttr>(getValue()))
+    if (failed(StaticExprAttr::verify([&] { return emitOpError(); },
+                                     expression.getTree())))
+      return failure();
   auto value = literalInteger(getValue());
   auto width = literalWidth(getResult().getType());
   if (value && value->isNegative())

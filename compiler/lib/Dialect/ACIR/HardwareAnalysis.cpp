@@ -49,6 +49,8 @@ Operation *HardwareAnalysis::resolveCallee(CollectionOp collection) const {
 }
 bool HardwareAnalysis::isStaticEvaluable(
     Attribute expression, const HardwareBindings &bindings) const {
+  if (isa_and_nonnull<MathIntAttr>(expression))
+    return true;
   return detail::hardwareStaticEvaluable(
       detail::substituteHardwareAttribute(expression, bindings), bindings,
       AnalysisResolver(*this));
@@ -65,6 +67,16 @@ HardwareAnalysis::evaluateStatic(StaticExprAttr expression,
                                  Operation *site) const {
   return detail::evaluateHardwareStatic(AnalysisResolver(*this), expression,
                                         bindings, site);
+}
+FailureOr<Attribute>
+HardwareAnalysis::evaluateStatic(Attribute value,
+                                 const HardwareBindings &bindings,
+                                 Operation *site) const {
+  if (isa_and_nonnull<MathIntAttr>(value))
+    return value;
+  if (auto expression = dyn_cast_or_null<StaticExprAttr>(value))
+    return evaluateStatic(expression, bindings, site);
+  return site->emitOpError("expected an integer or static expression");
 }
 Attribute HardwareAnalysis::substituteAttribute(
     Attribute attribute, const HardwareBindings &bindings) const {

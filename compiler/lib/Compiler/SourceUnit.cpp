@@ -233,6 +233,10 @@ void stripStructuredProvenance(ModuleOp module) {
   });
   module->walk([&](Operation *operation) {
     operation->removeAttr("ac.origin");
+    if (auto constant = dyn_cast<ac::BitsConstantOp>(operation))
+      if (auto expression = dyn_cast<ac::StaticExprAttr>(constant.getValue()))
+        if (auto integer = ac::directBitsConstantInteger(expression))
+          constant->setAttr("value", integer);
     StringRef name = operation->getName().getStringRef();
     if (name == "sac.effect" || name == "gfir.effect")
       operation->removeAttr("location");

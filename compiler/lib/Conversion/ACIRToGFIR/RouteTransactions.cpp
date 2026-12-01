@@ -8371,12 +8371,7 @@ bool isControlLiteralOne(Value value) {
   auto op = value.getDefiningOp<ac::BitsConstantOp>();
   if (!op)
     return false;
-  auto tree = op.getValue().getTree();
-  if (tree.getAs<StringAttr>("kind").getValue() != "literal")
-    return false;
-  auto attribute = tree.getAs<DictionaryAttr>("value");
-  auto integer = attribute ? attribute.getAs<ac::MathIntAttr>("value")
-                           : ac::MathIntAttr();
+  auto integer = ac::directBitsConstantInteger(op.getValue());
   return integer && llvm::APSInt(integer.getCanonicalValue()) == 1;
 }
 

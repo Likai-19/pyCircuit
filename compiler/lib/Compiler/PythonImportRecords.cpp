@@ -803,6 +803,12 @@ private:
       std::optional<bool> tupleCall = false);
   ac::StaticExprAttr literal(uint64_t value, const AstNode &node,
                              FlatSymbolRefAttr owner);
+  ac::StaticExprAttr literal(ac::MathIntAttr value, const AstNode &node,
+                             FlatSymbolRefAttr owner);
+  Attribute bitsConstantLiteral(ac::MathIntAttr value, const AstNode &node,
+                                FlatSymbolRefAttr owner);
+  Attribute bitsConstantLiteral(uint64_t value, const AstNode &node,
+                                FlatSymbolRefAttr owner);
   Type bits(uint64_t width, const AstNode &node, FlatSymbolRefAttr owner);
   Type internalBits(unsigned width, const AstNode &node, FlatSymbolRefAttr owner);
   FailureOr<Value> constant(Type type, unsigned value, const AstNode &node,
@@ -1209,7 +1215,7 @@ NumericLoweringSite Importer::numericSite(const AstNode &node,
                                           FlatSymbolRefAttr ownerSymbol) {
   return {node.location(b.getContext(), source.path),
           sourceOccurrence(b, ownerSymbol, node),
-          sourceSpan(b, source.path, node)};
+          sourceSpan(b, source.path, node), structuredSource};
 }
 const NumericValue *Importer::findValueInfo(Value value) const {
   auto found = numericValues.find(value);
@@ -3364,7 +3370,8 @@ Importer::fixedUnsignedShift(Value input, const llvm::APSInt &count,
   auto knownCount =
       createOp(at, loc, ac::BitsConstantOp::getOperationName(), {},
                TypeRange{input.getType()},
-               {at.getNamedAttr("value", literal(amount, node, symbol))})
+               {at.getNamedAttr("value",
+                                bitsConstantLiteral(amount, node, symbol))})
           ->getResult(0);
   auto result = createOp(at, loc, ac::BitsBinaryOp::getOperationName(),
                          {input, knownCount}, TypeRange{input.getType()},
@@ -3572,18 +3579,35 @@ FailureOr<Value> Importer::expression(
 #include "PythonImportExpressions.inc"
   if (staticOnly(staticOnly, node) &&
       (!expected || isa<ac::BitsType>(*expected))) {
-    auto expression = staticExpr(node, ownerSymbol);
-    if (failed(expression))
-      return failure();
     ac::HardwareAnalysis analysis(*body);
     std::optional<llvm::APSInt> known;
-    if (analysis.isStaticEvaluable(*expression, {})) {
-      auto evaluated = analysis.evaluateStatic(
-          *expression, {}, at.getInsertionBlock()->getParentOp());
-      if (failed(evaluated))
-        return failure();
-      if (auto integer = dyn_cast<ac::MathIntAttr>(*evaluated))
+    ac::StaticExprAttr expression;
+    if (structuredSource && sourceLiteral) {
+      if (auto integer = sourceLiteral.getAs<ac::MathIntAttr>("value"))
         known = llvm::APSInt(integer.getCanonicalValue());
+    } else if (structuredSource && node.kind() == "Constant") {
+      if (auto encoded = dyn_cast_or_null<DictionaryAttr>(node.get("value"));
+          encoded && encoded.getAs<StringAttr>("integer")) {
+        auto integer = parseStaticInteger(
+            b, encoded.getAs<StringAttr>("integer").getValue(), error);
+        if (failed(integer))
+          return failure();
+        known = llvm::APSInt(integer->getCanonicalValue());
+      }
+    }
+    if (!known) {
+      auto lowered = staticExpr(node, ownerSymbol);
+      if (failed(lowered))
+        return failure();
+      expression = *lowered;
+      if (analysis.isStaticEvaluable(expression, {})) {
+        auto evaluated = analysis.evaluateStatic(
+            expression, {}, at.getInsertionBlock()->getParentOp());
+        if (failed(evaluated))
+          return failure();
+        if (auto integer = dyn_cast<ac::MathIntAttr>(*evaluated))
+          known = llvm::APSInt(integer.getCanonicalValue());
+      }
     }
     Type type;
     if (expected && !known)
@@ -3625,6 +3649,7 @@ FailureOr<Value> Importer::expression(
     } else if (!type)
       return error()
              << "static integer width is unproved without concrete bindings";
+    Attribute payload = expression;
     if (known && known->isNegative()) {
       auto width = llvm::APSInt(cast<ac::BitsType>(type)
                                     .getLiteralWidth()
@@ -3632,25 +3657,15 @@ FailureOr<Value> Importer::expression(
                        .getZExtValue();
       auto encoded =
           llvm::APSInt(known->sextOrTrunc(static_cast<unsigned>(width)), true);
-      auto site = numericSite(node, ownerSymbol);
-      expression = ac::StaticExprAttr::get(
-          at.getContext(),
-          at.getDictionaryAttr(
-              {at.getNamedAttr("kind", at.getStringAttr("literal")),
-               at.getNamedAttr(
-                   "value",
-                   at.getDictionaryAttr(
-                       {at.getNamedAttr("kind", at.getStringAttr("integer")),
-                        at.getNamedAttr(
-                            "value",
-                            ac::MathIntAttr::get(at.getContext(), encoded))})),
-               at.getNamedAttr("origin", site.origin),
-               at.getNamedAttr("location", site.sourceSpan)}));
+      payload = bitsConstantLiteral(
+          ac::MathIntAttr::get(at.getContext(), encoded), node, ownerSymbol);
+    } else if (structuredSource && known) {
+      payload = ac::MathIntAttr::get(at.getContext(), *known);
     }
     Value value =
         createOp(at, node.location(b.getContext(), source.path),
                  ac::BitsConstantOp::getOperationName(), {}, TypeRange{type},
-                 {at.getNamedAttr("value", *expression)})
+                 {at.getNamedAttr("value", payload)})
             ->getResult(0);
     std::optional<IntegerInterval> interval;
     if (known) {
@@ -3706,25 +3721,19 @@ FailureOr<Value> Importer::expression(
       expected = makeWidth(1);
     if (!expected || !isa<ac::BitsType>(*expected))
       return error() << "hardware literal width is ambiguous";
-    auto expression = staticExpr(node, ownerSymbol);
-    if (failed(expression))
-      return failure();
+    Attribute payload;
     if (auto boolean = dyn_cast_or_null<BoolAttr>(literalValue)) {
-      auto integer =
-          parseStaticInteger(b, boolean.getValue() ? "1" : "0", error);
-      if (failed(integer))
+      payload = bitsConstantLiteral(boolean.getValue(), node, ownerSymbol);
+    } else {
+      auto expression = staticExpr(node, ownerSymbol);
+      if (failed(expression))
         return failure();
-      NamedAttrList tree(expression->getTree());
-      tree.set("value", b.getDictionaryAttr(
-                            {b.getNamedAttr("kind", b.getStringAttr("integer")),
-                             b.getNamedAttr("value", *integer)}));
-      expression = ac::StaticExprAttr::get(b.getContext(),
-                                           tree.getDictionary(b.getContext()));
+      payload = *expression;
     }
     Value value =
         createOp(at, node.location(b.getContext(), source.path),
                  ac::BitsConstantOp::getOperationName(), {},
-                 TypeRange{*expected}, {at.getNamedAttr("value", *expression)})
+                 TypeRange{*expected}, {at.getNamedAttr("value", payload)})
             ->getResult(0);
     remember(value, ValueKind::Boolean, {}, literalValue);
     return value;
@@ -4388,23 +4397,11 @@ FailureOr<Type> Importer::expressionType(const AstNode &node,
 
 FailureOr<Value> Importer::trueValue(const AstNode &node, OpBuilder &at,
                                      FlatSymbolRefAttr ownerSymbol) {
-  auto one = parseStaticInteger(b, "1", error);
-  if (failed(one))
-    return failure();
-  DictionaryAttr integer =
-      b.getDictionaryAttr({b.getNamedAttr("kind", b.getStringAttr("integer")),
-                           b.getNamedAttr("value", *one)});
-  auto expression = ac::StaticExprAttr::get(
-      b.getContext(),
-      b.getDictionaryAttr(
-          {b.getNamedAttr("kind", b.getStringAttr("literal")),
-           b.getNamedAttr("value", integer),
-           b.getNamedAttr("origin", sourceOccurrence(b, ownerSymbol, node)),
-           b.getNamedAttr("location", sourceSpan(b, source.path, node))}));
   Type type = internalBits(1, node, ownerSymbol);
   return createOp(at, node.location(b.getContext(), source.path),
                   ac::BitsConstantOp::getOperationName(), {}, TypeRange{type},
-                  {at.getNamedAttr("value", expression)})
+                  {at.getNamedAttr("value",
+                                   bitsConstantLiteral(1, node, ownerSymbol))})
       ->getResult(0);
 }
 

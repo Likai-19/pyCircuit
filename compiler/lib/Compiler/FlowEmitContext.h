@@ -85,10 +85,10 @@ public:
   mlir::FailureOr<llvm::APInt> number(llvm::StringRef decimal,
                                       mlir::Operation *site) const;
   // Closed integer value of one static expression.
-  mlir::FailureOr<llvm::APInt> integer(ac::StaticExprAttr expression,
+  mlir::FailureOr<llvm::APInt> integer(mlir::Attribute expression,
                                        mlir::Operation *site) const;
   // The same value when it is a nonnegative integer that fits 64 bits.
-  mlir::FailureOr<uint64_t> unsignedInteger(ac::StaticExprAttr expression,
+  mlir::FailureOr<uint64_t> unsignedInteger(mlir::Attribute expression,
                                             mlir::Operation *site) const;
   // Width of one Bits type; the flow target admits only concrete widths.
   mlir::FailureOr<std::string> width(mlir::Type bits,

@@ -659,7 +659,8 @@ private:
         return op.emitOpError() << "bits constant requires integer";
       return knownInteger(integer, *w);
     }
-    auto literal = ctx.staticValue(op.getValue(), s.bindings, op);
+    auto literal =
+        ctx.staticValue(cast<ac::StaticExprAttr>(op.getValue()), s.bindings, op);
     if (failed(literal))
       return failure();
     return "gfsim::FourState<" + *w + ">::known(pyc_bits<" + *w + ">(" +
