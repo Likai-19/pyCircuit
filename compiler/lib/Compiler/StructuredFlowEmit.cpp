@@ -172,6 +172,8 @@ private:
   LogicalResult emitEffect(gfir::EffectOp effect);
   LogicalResult emitIf(gfir::IfOp branch);
   LogicalResult emitTableMap(ac::TableMapOp map);
+  LogicalResult emitTableMatch(ac::TableMatchOp match);
+  LogicalResult emitTableChoose(ac::TableChooseOp choose);
   FailureOr<StateFacts *> state(Value handle);
   FailureOr<std::string> stateValue(StateFacts *state);
   SmallVector<gfir::EffectOp> &observations();
@@ -1162,6 +1164,10 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
   }
   if (auto map = dyn_cast<ac::TableMapOp>(op))
     return emitTableMap(map);
+  if (auto match = dyn_cast<ac::TableMatchOp>(op))
+    return emitTableMatch(match);
+  if (auto choose = dyn_cast<ac::TableChooseOp>(op))
+    return emitTableChoose(choose);
   if (auto view = dyn_cast<ac::TableViewOp>(op)) {
     auto inputTable = cast<ac::TableType>(view.getInput().getType());
     auto resultTable = cast<ac::TableType>(view.getResult().getType());
@@ -1318,6 +1324,111 @@ LogicalResult BodyEmitter::emitTableMap(ac::TableMapOp map) {
         << *expression << ";\n";
   }
   out << "      ++" << ordinal << ";\n    }\n";
+  return success();
+}
+
+// A match column packs into one bit per row: bit i is the body's verdict on
+// row i. Wide masks span several 64-bit words.
+LogicalResult BodyEmitter::emitTableMatch(ac::TableMatchOp match) {
+  auto shape = emitter.extents(cast<ac::TableType>(match.getInput().getType()),
+                              match);
+  auto maskType = emitter.type(match.getResult().getType(), match);
+  auto input = value(match.getInput());
+  if (failed(shape) || failed(maskType) || failed(input))
+    return failure();
+  if (shape->size() != 1)
+    return match.emitOpError() << "structured flow supports rank-one Tables";
+  Block &body = match.getBody().front();
+  auto yield = dyn_cast<ac::YieldOp>(body.getTerminator());
+  if (!yield || yield.getValues().size() != 1 ||
+      body.getNumArguments() != 1 + match.getCaptures().size())
+    return match.emitOpError() << "Table match requires one verdict per row";
+  for (auto [argument, capture] :
+       llvm::zip(body.getArguments().drop_front(), match.getCaptures())) {
+    auto expression = value(capture);
+    if (failed(expression))
+      return failure();
+    expressions_[argument] = *expression;
+  }
+  const std::uint64_t rows = (*shape)[0];
+  const unsigned words = static_cast<unsigned>((rows + 63) / 64);
+  const std::string packed = "pyc_v" + std::to_string(next_++);
+  const std::string index = "pyc_v" + std::to_string(next_++);
+  out << "    std::uint64_t " << packed << "[" << words << "] = {};\n"
+      << "    for (std::size_t " << index << " = 0; " << index << " < "
+      << rows << "ULL; ++" << index << ") {\n";
+  expressions_[body.getArgument(0)] = "(" + *input + ")[" + index + "]";
+  auto verdict = value(yield.getValues()[0]);
+  if (failed(verdict))
+    return failure();
+  out << "      if ((" << *verdict << ").toBool()) " << packed << "[" << index
+      << " / 64] |= (std::uint64_t(1) << (" << index << " % 64));\n"
+      << "    }\n";
+  const std::string name = "pyc_v" + std::to_string(next_++);
+  out << "    " << *maskType << " " << name << "{};\n";
+  for (unsigned word = 0; word < words; ++word)
+    out << "    " << name << ".setWord(" << word << ", " << packed << "["
+        << word << "]);\n";
+  expressions_[match.getResult()] = name;
+  return success();
+}
+
+// A choose picks count rows out of the mask greedily: order low keeps the
+// lowest set bit, high the highest, and each pick leaves the mask. The
+// results are the picked indices, then their valid flags.
+LogicalResult BodyEmitter::emitTableChoose(ac::TableChooseOp choose) {
+  auto shape = emitter.extents(cast<ac::TableType>(choose.getInput().getType()),
+                              choose);
+  auto mask = value(choose.getMask());
+  if (failed(shape) || failed(mask))
+    return failure();
+  if (shape->size() != 1)
+    return choose.emitOpError() << "structured flow supports rank-one Tables";
+  const std::uint64_t rows = (*shape)[0];
+  const int64_t count = choose.getCount();
+  if (count <= 0 ||
+      static_cast<unsigned>(2 * count) != choose.getResults().size())
+    return choose.emitOpError() << "Table choose requires its indices and "
+                                  "valid flags";
+  const unsigned words = static_cast<unsigned>((rows + 63) / 64);
+  const std::string remaining = "pyc_v" + std::to_string(next_++);
+  out << "    std::uint64_t " << remaining << "[" << words << "] = {};\n";
+  for (unsigned word = 0; word < words; ++word)
+    out << "    " << remaining << "[" << word << "] = (" << *mask
+        << ").word(" << word << ");\n";
+  SmallVector<std::string> indices, valids;
+  for (int64_t rank = 0; rank < count; ++rank) {
+    const std::string index = "pyc_v" + std::to_string(next_++);
+    const std::string valid = "pyc_v" + std::to_string(next_++);
+    out << "    std::uint64_t " << index << " = 0;\n"
+        << "    bool " << valid << " = false;\n";
+    // The last hit wins, so the scan runs against the wanted order.
+    if (choose.getOrder() == "low")
+      out << "    for (std::size_t pyc_bit = " << rows
+          << "; pyc_bit-- > 0;) {\n";
+    else
+      out << "    for (std::size_t pyc_bit = 0; pyc_bit < " << rows
+          << "; ++pyc_bit) {\n";
+    out << "      const bool pyc_hit = ((" << remaining
+        << "[pyc_bit / 64] >> (pyc_bit % 64)) & 1u) != 0;\n"
+        << "      " << valid << " = " << valid << " || pyc_hit;\n"
+        << "      if (pyc_hit) " << index << " = pyc_bit;\n"
+        << "    }\n"
+        << "    if (" << valid << ") " << remaining << "[" << index
+        << " / 64] &= ~(std::uint64_t(1) << (" << index << " % 64));\n";
+    indices.push_back(index);
+    valids.push_back(valid);
+  }
+  for (auto [position, result] : llvm::enumerate(choose.getResults())) {
+    auto resultType = emitter.type(result.getType(), choose);
+    if (failed(resultType))
+      return failure();
+    if (static_cast<int64_t>(position) < count)
+      define(result, *resultType, *resultType + "(" + indices[position] + ")");
+    else
+      define(result, *resultType,
+             *resultType + "(" + valids[position - count] + " ? 1u : 0u)");
+  }
   return success();
 }
 

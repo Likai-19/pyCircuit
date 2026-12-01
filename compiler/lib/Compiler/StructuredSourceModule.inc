@@ -725,6 +725,21 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         moduleValues[target.string("id")] = *memory;
         continue;
       }
+      // A fixed-result producer (table.first, argmin, the encoders) binds
+      // its results to ordinary Names, as a pure helper body does.
+      if (!fixedResultCall(rhs).empty()) {
+        auto bound = bindFixedResults(statement, at, decl.symbol, values,
+                                      instances, nullptr, {}, false);
+        if (failed(bound) || !*bound)
+          return failed(bound) ? failure()
+                               : (error() << "fixed-result producer requires "
+                                            << "its Tuple of Names");
+        for (AstNode leaf : targets) {
+          moduleValues[leaf.string("id")] = values.lookup(leaf.string("id"));
+          moduleLocals.insert(leaf.string("id"));
+        }
+        continue;
+      }
       SmallVector<Value> results;
       if (moduleCall(rhs)) {
         auto call = structuredModuleCall(rhs, values);
