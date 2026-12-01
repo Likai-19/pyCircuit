@@ -193,7 +193,13 @@ if ((node.kind() == "Constant" || sourceLiteral) && expected && !isa<ac::BitsTyp
 if ((node.kind() == "Attribute" || node.kind() == "Subscript") &&
     !sourceLiteral && plainAccessPath(node)) {
   StringRef root = assignmentRoot(node);
-  if (!queryBound(root) && values.contains(root)) {
+  // A structured ordered body binds state names to their !ac.state handles.
+  // Route those roots through the ordinary attribute descent instead: the
+  // base name resolves through sourceEffectExpression to a sac.load payload,
+  // and the field projection applies to that payload struct.
+  if (!queryBound(root) && values.contains(root) &&
+      !(structuredSource &&
+        isa<ac::StateType>(values.lookup(root).getType()))) {
     auto path = resolveAccessPath(node, values.lookup(root).getType(), ownerSymbol);
     if (failed(path)) return failure();
     return readAccessPath(*path, at, ownerSymbol, values, instances, captures);
