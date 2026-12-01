@@ -278,10 +278,9 @@ def SAC_EffectOp : SAC_Op<"effect", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Capture an ordered assertion, log or report";
   let description = [{
-    The source's assert, log and report. site and location keep the full
-    source dictionaries: the linker derives the check and observation
-    identities from them, so failure records and event streams stay
-    byte-identical with the routed flow.
+    The source's assert, log and report. The linker derives check and
+    observation identities from the site dictionary. Older units can carry a
+    separate diagnostic location.
   }];
   let arguments = (ins Variadic<AnyType>:$values, StrAttr:$kind,
       OptionalAttr<StrAttr>:$message, OptionalAttr<DictionaryAttr>:$spec,

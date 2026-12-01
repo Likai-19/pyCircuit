@@ -320,12 +320,9 @@ def GFIR_EffectOp : GFIR_Op<"effect", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Capture an ordered assertion, log or report";
   let description = [{
-    Assertions and observations in program order. The optional identity
-    dictionaries (check_id for assert, observation_id for log/report) and the
-    location dictionary are assigned when a package is linked; handwritten
-    structured packages may carry them already, and emitted packages always
-    do, so failure records and event streams stay byte-identical with the
-    routed flow.
+    Assertions and observations in program order. The linker assigns
+    check_id for assert and observation_id for log or report. Older packages
+    can carry a separate diagnostic location.
   }];
   let arguments = (ins Variadic<AnyType>:$values, StrAttr:$kind,
       OptionalAttr<StrAttr>:$message, OptionalAttr<DictionaryAttr>:$spec,

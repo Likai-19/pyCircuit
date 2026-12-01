@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -59,7 +60,9 @@ def _toolchain() -> Path:
     return prefix
 
 
-def _run(target: str, source: Path, build: Path, cycles: int = CYCLES):
+def _run(
+    target: str, source: Path, build: Path, cycles: int = CYCLES, *, ir: str | None = None
+):
     result = _cli(
         "run",
         str(source),
@@ -73,6 +76,7 @@ def _run(target: str, source: Path, build: Path, cycles: int = CYCLES):
         str(_toolchain()),
         "--timeout",
         "600",
+        *(("--ir", ir) if ir else ()),
     )
     records = [
         json.loads(line) for line in result.stdout.splitlines() if line[:1] == "{"
@@ -141,6 +145,38 @@ def test_flow_source_check_fails_like_hardware(tmp_path: Path):
     assert failures[0] == failures[1]
     assert failures[0]["code"] == "source_check_failed"
     assert failures[0]["message"] == "struct_transform: word"
+
+
+def test_structured_flow_publishes_compact_ir_and_preserves_checks(tmp_path: Path):
+    example = tmp_path / "struct_transform"
+    shutil.copytree(EXAMPLE, example, ignore=shutil.ignore_patterns(".pycircuit_out"))
+    dut = example / "struct_transform.py"
+    source = dut.read_text()
+    correct = "word=state.word + op_wide + 1,"
+    assert correct in source
+    dut.write_text(source.replace(correct, "word=state.word + op_wide + 2,"))
+
+    build = tmp_path / "structured-flow"
+    result, records = _run("flow", example, build, 12, ir="structured")
+    assert result.returncode != 0
+    assert records, result.stdout + result.stderr
+    assert records[-1]["status"] == "FAILED"
+    assert records[-1]["epoch_time"] == "0"
+    error = records[-1]["error"]
+    assert error["code"] == "source_check_failed"
+    assert error["message"] == "struct_transform: word"
+    assert error["check_id"]["check"]["site"]["ast_path"]
+    assert error["source"] is None
+
+    units = list((build / "units").rglob("*.sac"))
+    assert any(unit.name.endswith(".interface.sac") for unit in units)
+    assert any(not unit.name.endswith(".interface.sac") for unit in units)
+    provenance = re.compile(r"\b(?:location|origin)\s*=|\bloc\(")
+    artifacts = [*units, build / "structured/design.gfir.mlir"]
+    texts = {artifact: artifact.read_text() for artifact in artifacts}
+    assert any("#ac.static_expr" in text for text in texts.values())
+    for artifact, text in texts.items():
+        assert not provenance.search(text), artifact
 
 
 def test_flow_reports_the_first_of_simultaneous_failures_like_hardware(

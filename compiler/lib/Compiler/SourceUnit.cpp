@@ -10,6 +10,7 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassInstrumentation.h"
 #include "mlir/Pass/PassManager.h"
+#include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/ADT/STLExtras.h"
@@ -202,6 +203,38 @@ DictionaryAttr exportOccurrence(StringAttr symbol, ArrayAttr exports,
 
 } // namespace
 
+void stripStructuredProvenance(ModuleOp module) {
+  AttrTypeReplacer replacer;
+  replacer.addReplacement([](DictionaryAttr dictionary)
+                             -> std::optional<Attribute> {
+    SmallVector<NamedAttribute> fields;
+    for (NamedAttribute field : dictionary) {
+      // Custom dictionaries may have similarly named scalar data.
+      StringRef name = field.getName().getValue();
+      auto value = dyn_cast<DictionaryAttr>(field.getValue());
+      if (value &&
+          ((name == "location" && value.getAs<StringAttr>("path") &&
+            value.getAs<IntegerAttr>("line")) ||
+           (name == "origin" && value.getAs<DictionaryAttr>("site") &&
+            value.getAs<ArrayAttr>("expansion"))))
+        continue;
+      fields.push_back(field);
+    }
+    if (fields.size() == dictionary.size())
+      return std::nullopt;
+    return DictionaryAttr::get(dictionary.getContext(), fields);
+  });
+  module->walk([&](Operation *operation) {
+    operation->removeAttr("ac.origin");
+    StringRef name = operation->getName().getStringRef();
+    if (name == "sac.effect" || name == "gfir.effect")
+      operation->removeAttr("location");
+  });
+  replacer.recursivelyReplaceElementsIn(module, /*replaceAttrs=*/true,
+                                       /*replaceLocs=*/false,
+                                       /*replaceTypes=*/true);
+}
+
 FailureOr<OwningOpRef<ModuleOp>>
 extractStructuredSourceInterface(ModuleOp body) {
   auto exports = body->getAttrOfType<ArrayAttr>("sac.exports");
@@ -294,11 +327,12 @@ extractStructuredSourceInterface(ModuleOp body) {
          // declaration, so a consumer registry admits it without the body.
          builder.getNamedAttr("ac.source_owner", owner),
          builder.getNamedAttr("ac.declaration_role",
-                              builder.getStringAttr("definition")),
-         builder.getNamedAttr(
-             "ac.origin",
-             exportOccurrence(operation.getAttrOfType<StringAttr>("sym_name"),
-                              exports, builder))});
+                              builder.getStringAttr("definition"))});
+    if (!body->hasAttr("sac.compact"))
+      state.addAttribute(
+          "ac.origin",
+          exportOccurrence(operation.getAttrOfType<StringAttr>("sym_name"),
+                           exports, builder));
     builder.create(state);
   }
   return std::move(interface);
@@ -372,7 +406,11 @@ FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
   lowering.addPass(detail::createAnalyzeRuleWritesPass());
   lowering.addPass(detail::createInferSourceBindingsPass(sourceOwner, headers));
   lowering.addPass(detail::createLowerPythonSourcePass(sourceOwner, headers));
-  if (failed(lowering.run(*body)) ||
+  if (failed(lowering.run(*body)))
+    return failure();
+  (*body)->setAttr("sac.compact", UnitAttr::get(body->getContext()));
+  stripStructuredProvenance(*body);
+  if (failed(verify(*body)) ||
       failed(verifyStructuredSourceUnit(*body, /*interface=*/false, emitError)))
     return failure();
   auto interface = extractStructuredSourceInterface(*body);

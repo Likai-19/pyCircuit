@@ -691,7 +691,7 @@ mlir::LogicalResult runStructuredLink(const Options &options,
   if (mlir::failed(program))
     return mlir::failure();
   llvm::raw_string_ostream output(result);
-  (*program)->print(output, mlir::OpPrintingFlags().enableDebugInfo());
+  (*program)->print(output);
   output << '\n';
   output.flush();
 

@@ -101,13 +101,16 @@ LogicalResult verifyDeclaration(Operation *operation, DictionaryAttr owner,
   auto role = operation->getAttrOfType<StringAttr>("ac.declaration_role");
   auto name =
       operation->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
+  bool checkOrigin = !detail::hasCompactStructuredSource(operation) ||
+                     operation->hasAttr("ac.origin");
   if (!isa<SymbolOpInterface>(operation) || !name || name.getValue().empty() ||
       failed(detail::verifySourceOwner(declarationOwner, emitError)) ||
-      failed(detail::verifyOccurrence(origin, emitError)) ||
-      failed(detail::verifyOriginDefinition(
-          origin,
-          FlatSymbolRefAttr::get(operation->getContext(), name.getValue()),
-          "source declaration", emitError)) ||
+      (checkOrigin &&
+       (failed(detail::verifyOccurrence(origin, emitError)) ||
+        failed(detail::verifyOriginDefinition(
+            origin,
+            FlatSymbolRefAttr::get(operation->getContext(), name.getValue()),
+            "source declaration", emitError)))) ||
       !role)
     return emitError() << "source declaration envelope is malformed";
   if (role.getValue() == "definition") {

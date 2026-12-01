@@ -1262,9 +1262,7 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
             armAt.getNamedAttr("kind", armAt.getStringAttr("assert")),
             armAt.getNamedAttr(
                 "site", sourceOccurrence(armAt, decl.symbol, armStatement)
-                            .getAs<DictionaryAttr>("site")),
-            armAt.getNamedAttr(
-                "location", sourceSpan(armAt, source.path, armStatement))};
+                            .getAs<DictionaryAttr>("site"))};
         if (*message)
           assertAttrs.push_back(armAt.getNamedAttr("message", *message));
         createOp(armAt, armStatement.location(b.getContext(), source.path),
@@ -1310,10 +1308,7 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
                armAt.getNamedAttr(
                    "site",
                    sourceOccurrence(armAt, decl.symbol, armStatement)
-                       .getAs<DictionaryAttr>("site")),
-               armAt.getNamedAttr(
-                   "location",
-                   sourceSpan(armAt, source.path, armStatement))});
+                       .getAs<DictionaryAttr>("site"))});
           continue;
         }
         if (armCall.kind() != "Call")
@@ -1444,9 +1439,7 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
               inside.getNamedAttr("kind", inside.getStringAttr("assert")),
               inside.getNamedAttr(
                   "site", sourceOccurrence(inside, decl.symbol, statement)
-                      .getAs<DictionaryAttr>("site")),
-              inside.getNamedAttr(
-                  "location", sourceSpan(inside, source.path, statement))};
+                      .getAs<DictionaryAttr>("site"))};
           if (*message)
             attrs.push_back(inside.getNamedAttr("message", *message));
           createOp(inside, statement.location(b.getContext(), source.path),
@@ -1491,9 +1484,7 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
                  inside.getNamedAttr("spec", spec),
                  inside.getNamedAttr(
                      "site", sourceOccurrence(inside, decl.symbol, statement)
-                      .getAs<DictionaryAttr>("site")),
-                 inside.getNamedAttr(
-                     "location", sourceSpan(inside, source.path, statement))});
+                      .getAs<DictionaryAttr>("site"))});
             continue;
           }
           if (call.kind() == "Call") {

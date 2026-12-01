@@ -5,6 +5,9 @@
 
 namespace acir::compiler {
 
+// Omit source coordinates and diagnostic origins at structured IR boundaries.
+void stripStructuredProvenance(mlir::ModuleOp module);
+
 // Compile the same captured Python AST and binding plan, but emit Structured
 // Source ACIR directly instead of producing and normalizing legacy source ACIR.
 mlir::FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(

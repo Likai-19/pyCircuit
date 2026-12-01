@@ -397,6 +397,13 @@ private:
               OperationEquivalence::IgnoreLocations))
         return unit.header.emitOpError(
             "SAC interface is stale or differs from the body-derived interface");
+      // Rich SAC artifacts remain linkable alongside new compact units.
+      if (requireOwningDefinitions && !unit.body->hasAttr("sac.compact")) {
+        OwningOpRef<ModuleOp> compact(cast<ModuleOp>(unit.body->clone()));
+        stripStructuredProvenance(*compact);
+        unit.body = *compact;
+        normalizedBodies_.push_back(std::move(compact));
+      }
       for (Operation &op : unit.body.getBody()->getOperations()) {
         StringAttr name = SymbolTable::getSymbolName(&op);
         if (!name)
@@ -648,9 +655,6 @@ private:
             occurrence = syntheticOccurrence(b, qualified, effectOrdinal);
           ++effectOrdinal;
           if (effect.getKind() == "assert") {
-            if (!effect.getLocationAttr())
-              return effect.emitOpError("linked assertion requires location"),
-                     WalkResult::interrupt();
             auto identity = b.getDictionaryAttr(
                 {b.getNamedAttr("registration", registration),
                  b.getNamedAttr("check", occurrence),
@@ -659,9 +663,6 @@ private:
             effect->setAttr("check_id", identity);
             effect->removeAttr("observation_id");
           } else {
-            if (!effect.getLocationAttr())
-              return effect.emitOpError("linked observation requires location"),
-                     WalkResult::interrupt();
             auto owner = b.getDictionaryAttr(
                 {b.getNamedAttr("instance_path", b.getArrayAttr({}))});
             auto identity = b.getDictionaryAttr(
@@ -793,6 +794,7 @@ private:
     if (failed(buildRoot(resetSemantics)) || failed(assignEffects()) ||
         failed(rejectConstantReferences()))
       return failure();
+    stripStructuredProvenance(*package_);
     if (failed(verify(*package_)))
       return failure();
     WalkResult residual = package_->walk([](Operation *op) {
@@ -810,6 +812,7 @@ private:
   ac::detail::EmitError emitError;
   MLIRContext *context;
   Builder builder;
+  SmallVector<OwningOpRef<ModuleOp>> normalizedBodies_;
   llvm::StringMap<Operation *> modules_;
   llvm::StringMap<Operation *> functions_;
   SmallVector<func::FuncOp> helperSnapshots_;
@@ -905,13 +908,10 @@ verifyStructuredPackage(ModuleOp package, ac::detail::EmitError emitError) {
         return WalkResult::interrupt();
       }
     if (auto effect = dyn_cast<gfir::EffectOp>(op)) {
-      bool valid = effect.getLocationAttr() != nullptr;
-      if (effect.getKind() == "assert")
-        valid &= effect->getAttrOfType<DictionaryAttr>("check_id") != nullptr;
-      else
-        valid &= effect->getAttrOfType<DictionaryAttr>("observation_id") != nullptr;
-      if (!valid) {
-        status = effect.emitOpError("linked effect requires location and identity");
+      StringRef identity =
+          effect.getKind() == "assert" ? "check_id" : "observation_id";
+      if (!effect->getAttrOfType<DictionaryAttr>(identity)) {
+        status = effect.emitOpError() << "linked effect requires " << identity;
         return WalkResult::interrupt();
       }
     }

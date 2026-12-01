@@ -569,11 +569,12 @@ LogicalResult BodyEmitter::emitEffect(gfir::EffectOp effect) {
     if (failed(condition))
       return failure();
     auto check = effect->getAttrOfType<DictionaryAttr>("check_id");
-    auto location = effect->getAttrOfType<DictionaryAttr>("location");
-    if (!check || !location)
-      return effect.emitOpError() << "assert requires check_id and location";
+    if (!check)
+      return effect.emitOpError() << "assert requires check_id";
     auto checkJson = emissionMetadataJson(check, effect);
-    auto sourceJson = emissionMetadataJson(location, effect);
+    auto location = effect.getLocationAttr();
+    auto sourceJson = location ? emissionMetadataJson(location, effect)
+                               : FailureOr<std::string>(std::string("null"));
     if (failed(checkJson) || failed(sourceJson))
       return failure();
     const std::string message = effect.getMessageAttr()

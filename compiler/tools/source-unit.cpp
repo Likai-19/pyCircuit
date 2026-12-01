@@ -87,7 +87,10 @@ bool writeModule(mlir::ModuleOp module, llvm::StringRef path) {
     llvm::errs() << error.message() << '\n';
     return false;
   }
-  module.print(output.os(), mlir::OpPrintingFlags().enableDebugInfo());
+  mlir::OpPrintingFlags flags;
+  if (!module->hasAttr("sac.compact"))
+    flags.enableDebugInfo();
+  module.print(output.os(), flags);
   output.os() << '\n';
   if (!closeOutput(output))
     return false;
@@ -288,9 +291,15 @@ structuredRegistryHeader(mlir::ModuleOp header) {
   (*result)->setAttr("ac.interfaces", builder.getArrayAttr(closure));
   (*result)->setAttr("ac.unit_kind", builder.getStringAttr("interface"));
   (*result)->setAttr("ac.stage", builder.getStringAttr("source"));
-  for (llvm::StringRef attr : {"sac.unit_kind", "sac.stage", "sac.exports",
-                               "sac.imports", "sac.import_bindings"})
+  for (llvm::StringRef attr : {"sac.stage", "sac.exports", "sac.imports",
+                               "sac.import_bindings"})
     (*result)->removeAttr(attr);
+  if ((*result)->getAttrOfType<mlir::StringAttr>("sac.unit_kind") &&
+      !(*result)->hasAttr("sac.compact")) {
+    (*result)->setAttr("sac.compact",
+                      mlir::UnitAttr::get(header.getContext()));
+    acir::compiler::stripStructuredProvenance(*result);
+  }
   return result;
 }
 

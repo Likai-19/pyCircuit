@@ -118,7 +118,8 @@ LogicalResult verifySignature(func::FuncOp helper, uint64_t &work) {
       !captures || !form || helper->hasAttr("ac.check_templates") ||
       helper->hasAttr("ac.record") || helper->hasAttr("ac.evaluation_path") ||
       failed(detail::verifyDeclarationMetadata(helper, owner, origin, role)) ||
-      failed(detail::verifyOriginDefinition(origin, symbol, "value helper", error)))
+      (origin && failed(detail::verifyOriginDefinition(
+                     origin, symbol, "value helper", error))))
     return error() << "value helper requires the ordinary hardware contract";
   if (!detail::hasQualifiedDeclarationIdentityForOwner(helper, owner))
     return error() << "value helper symbol does not match its SourceOwner";
