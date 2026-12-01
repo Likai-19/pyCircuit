@@ -223,9 +223,12 @@ public:
     }
     if (auto record = dyn_cast<ac::StructType>(type))
       return qualified(record.getName().getValue(), site, true);
-    if (isa<ac::EnumType>(type))
-      return site->emitOpError()
-             << "structured flow does not yet emit nominal Enum declarations";
+    if (auto enumeration = dyn_cast<ac::EnumType>(type)) {
+      auto declaration = analysis.lookupEnum(enumeration);
+      if (!declaration)
+        return site->emitOpError() << "enum declaration is unresolved";
+      return qualified(declaration.getSymName(), site, true);
+    }
     return site->emitOpError() << "type is not supported by structured flow";
   }
 
@@ -407,6 +410,7 @@ private:
                            llvm::raw_ostream &out);
   LogicalResult emitDut(DefinitionFacts &root, llvm::raw_ostream &out);
   FailureOr<std::string> portMap(DefinitionFacts &root);
+  LogicalResult emitEnum(ac::EnumOp declaration, llvm::raw_ostream &out);
   LogicalResult emitRecord(ac::StructOp record, llvm::raw_ostream &out,
                            DenseSet<Operation *> &done);
   LogicalResult validateClosedInitial(Value value);
@@ -820,6 +824,83 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
     out << "    if (!" << receiver << callee.function << "(";
     llvm::interleaveComma(arguments, out);
     out << ")) return false;\n";
+    return success();
+  }
+  if (auto create = dyn_cast<ac::EnumCreateOp>(op)) {
+    auto enumeration = emitter.analysis.lookupEnum(
+        cast<ac::EnumType>(create.getResult().getType()));
+    if (!enumeration)
+      return create.emitOpError() << "enum declaration is unresolved";
+    for (Attribute raw : enumeration.getMembers()) {
+      auto member = cast<DictionaryAttr>(raw);
+      if (member.getAs<StringAttr>("name").getValue() != create.getMember())
+        continue;
+      StringRef codeText =
+          cast<ac::MathIntAttr>(member.get("code")).getCanonicalValue();
+      llvm::APInt code(128, 0);
+      for (char digit : codeText)
+        code = code * 10 + static_cast<uint64_t>(digit - '0');
+      uint64_t carrierWidth = 0;
+      if (enumeration.getWidth().getCanonicalValue().getAsInteger(
+              10, carrierWidth))
+        return create.emitOpError() << "enum width is not a decimal integer";
+      auto literal = emitter.bitsLiteral(carrierWidth, code, create);
+      if (failed(literal))
+        return failure();
+      auto declared = emitter.type(create.getResult().getType(), create);
+      if (failed(declared))
+        return failure();
+      define(create.getResult(), *declared + "{" + *literal + "}");
+      return success();
+    }
+    return create.emitOpError() << "enum member is not declared";
+  }
+  if (auto toBits = dyn_cast<ac::EnumToBitsOp>(op)) {
+    // The Bits carrier view of one enum value: the declared code itself.
+    auto expression = value(toBits.getInput());
+    if (failed(expression))
+      return failure();
+    auto bitsType = emitter.type(toBits.getResult().getType(), toBits);
+    if (failed(bitsType))
+      return failure();
+    define(toBits.getResult(), *bitsType, "(" + *expression + ").code");
+    return success();
+  }
+  if (auto fromBits = dyn_cast<ac::EnumFromBitsOp>(op)) {
+    auto expression = value(fromBits.getInput());
+    if (failed(expression))
+      return failure();
+    auto enumeration = emitter.analysis.lookupEnum(
+        cast<ac::EnumType>(fromBits.getValue().getType()));
+    if (!enumeration)
+      return fromBits.emitOpError() << "enum declaration is unresolved";
+    auto enumType = emitter.type(fromBits.getValue().getType(), fromBits);
+    if (failed(enumType))
+      return failure();
+    define(fromBits.getValue(), *enumType, "{" + *expression + "}");
+    // Membership: the input code equals one declared member code.
+    uint64_t carrierWidth = 0;
+    if (enumeration.getWidth().getCanonicalValue().getAsInteger(
+            10, carrierWidth))
+      return fromBits.emitOpError() << "enum width is not a decimal integer";
+    std::string membership = "pyc_false";
+    for (Attribute raw : enumeration.getMembers()) {
+      auto member = cast<DictionaryAttr>(raw);
+      StringRef codeText =
+          cast<ac::MathIntAttr>(member.get("code")).getCanonicalValue();
+      llvm::APInt code(128, 0);
+      for (char digit : codeText)
+        code = code * 10 + static_cast<uint64_t>(digit - '0');
+      auto literal = emitter.bitsLiteral(carrierWidth, code, fromBits);
+      if (failed(literal))
+        return failure();
+      membership += " | pyc_eq(" + *expression + ", " + *literal + ")";
+    }
+    auto memberType =
+        emitter.type(fromBits.getMember().getType(), fromBits);
+    if (failed(memberType))
+      return failure();
+    define(fromBits.getMember(), *memberType, membership);
     return success();
   }
   if (auto constant = dyn_cast<ac::BitsConstant4Op>(op)) {
@@ -2114,6 +2195,54 @@ LogicalResult StructuredEmitter::validateClosedInitial(Value value) {
          << "structured flow requires a closed scalar/aggregate state initializer";
 }
 
+LogicalResult StructuredEmitter::emitEnum(ac::EnumOp declaration,
+                                          llvm::raw_ostream &out) {
+  auto name = qualified(declaration.getSymName(), declaration);
+  if (failed(name))
+    return failure();
+  SmallVector<StringRef> parts;
+  StringRef(*name).split(parts, "::");
+  for (StringRef part : ArrayRef<StringRef>(parts).drop_back())
+    out << "namespace " << part << " {\n";
+  // A nominal enum is one Bits carrier with the declared member codes;
+  // equality compares the code, matching the routed flow target.
+  out << "struct " << parts.back() << " {\n  gfsim::Bits<"
+      << declaration.getWidth().getCanonicalValue() << "> code{};\n"
+      << "  bool operator==(const struct " << parts.back()
+      << " &) const = default;\n};\n"
+      << "template <class Visitor>\nvoid pyc_for_each_bits(" << parts.back()
+      << " &value, Visitor &visit) { visit(value.code); }\n";
+  // Member constants: one static function per declared code.
+  uint64_t carrierWidth = 0;
+  {
+    StringRef widthText = declaration.getWidth().getCanonicalValue();
+    if (widthText.getAsInteger(10, carrierWidth))
+      return declaration.emitOpError() << "enum width is not a decimal integer";
+  }
+  for (Attribute raw : declaration.getMembers()) {
+    auto member = cast<DictionaryAttr>(raw);
+    auto memberName =
+        legal(member.getAs<StringAttr>("name").getValue(), declaration);
+    if (failed(memberName))
+      return failure();
+    StringRef codeText =
+        cast<ac::MathIntAttr>(member.get("code")).getCanonicalValue();
+    llvm::APInt code(128, 0);
+    for (char digit : codeText)
+      code = code * 10 + static_cast<uint64_t>(digit - '0');
+    if (code.getHiBits(64) != 0)
+      return declaration.emitOpError() << "enum member code is too large";
+    auto literal = bitsLiteral(carrierWidth, code, declaration);
+    if (failed(literal))
+      return failure();
+    out << "inline " << parts.back() << " " << *memberName << "() { return "
+        << parts.back() << "{" << *literal << "}; }\n";
+  }
+  for (size_t index = 1; index < parts.size(); ++index)
+    out << "} // namespace\n";
+  return success();
+}
+
 LogicalResult StructuredEmitter::emitRecord(ac::StructOp record,
                                             llvm::raw_ostream &out,
                                             DenseSet<Operation *> &done) {
@@ -2314,6 +2443,9 @@ FailureOr<FinalCppSourceParts> StructuredEmitter::run() {
   {
     llvm::raw_string_ostream out(parts.supportHeader);
     DenseSet<Operation *> records;
+    for (ac::EnumOp declaration : package.getOps<ac::EnumOp>())
+      if (failed(emitEnum(declaration, out)))
+        return failure();
     for (ac::StructOp record : package.getOps<ac::StructOp>())
       if (failed(emitRecord(record, out, records)))
         return failure();
