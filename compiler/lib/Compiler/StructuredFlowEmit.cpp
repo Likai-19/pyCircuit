@@ -171,6 +171,7 @@ private:
   LogicalResult emitWrite(gfir::WriteOp write);
   LogicalResult emitEffect(gfir::EffectOp effect);
   LogicalResult emitIf(gfir::IfOp branch);
+  LogicalResult emitLoop(gfir::LoopOp loop);
   LogicalResult emitTableMap(ac::TableMapOp map);
   LogicalResult emitTableMatch(ac::TableMatchOp match);
   LogicalResult emitTableChoose(ac::TableChooseOp choose);
@@ -488,6 +489,8 @@ LogicalResult BodyEmitter::materialize(Operation *op) {
     status = emitRead(read);
   else if (auto branch = dyn_cast<gfir::IfOp>(op))
     status = emitIf(branch);
+  else if (auto loop = dyn_cast<gfir::LoopOp>(op))
+    status = emitLoop(loop);
   else if (op->getNumResults() != 0 || isa<gfir::CallOp, func::CallOp>(op))
     status = emitValue(op);
   else
@@ -1162,6 +1165,17 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
            "(" + *table + ")[(" + *index + ").value()]");
     return success();
   }
+  if (auto ordinal = dyn_cast<gfir::OrdinalBitsOp>(op)) {
+    auto resultType = emitter.type(ordinal.getValue().getType(), ordinal);
+    if (failed(resultType))
+      return failure();
+    auto index = value(ordinal.getOrdinal());
+    if (failed(index))
+      return failure();
+    define(ordinal.getValue(), *resultType,
+           *resultType + "(static_cast<std::uint64_t>(" + *index + "))");
+    return success();
+  }
   if (auto map = dyn_cast<ac::TableMapOp>(op))
     return emitTableMap(map);
   if (auto match = dyn_cast<ac::TableMatchOp>(op))
@@ -1236,7 +1250,7 @@ LogicalResult BodyEmitter::emitIf(gfir::IfOp branch) {
         continue;
       }
       if (op.getNumResults() != 0 ||
-          isa<gfir::CallOp, func::CallOp, gfir::IfOp>(op)) {
+          isa<gfir::CallOp, func::CallOp, gfir::IfOp, gfir::LoopOp>(op)) {
         if (failed(materialize(&op)))
           return failure();
         continue;
@@ -1500,7 +1514,7 @@ LogicalResult BodyEmitter::emit() {
       continue;
     }
     if (op.getNumResults() != 0 ||
-        isa<gfir::CallOp, func::CallOp, gfir::IfOp>(op)) {
+        isa<gfir::CallOp, func::CallOp, gfir::IfOp, gfir::LoopOp>(op)) {
       if (failed(materialize(&op)))
         return failure();
       continue;
@@ -1781,6 +1795,11 @@ LogicalResult StructuredEmitter::collectTransactionCells(
           return failure();
         continue;
       }
+      if (auto loop = dyn_cast<gfir::LoopOp>(op)) {
+        if (failed(visitBlock(loop.getBody().front())))
+          return failure();
+        continue;
+      }
       auto call = dyn_cast<gfir::CallOp>(op);
       if (!call)
         continue;
@@ -1821,6 +1840,101 @@ LogicalResult StructuredEmitter::collectTransactionCells(
     return success();
   };
   return visitBlock(*body);
+}
+
+// A fixed-range loop carries its locals as mutable variables. Each iteration
+// reads the values it entered with, and its step assigns the next ones before
+// an optional break. The results are the carried values and the natural flag.
+LogicalResult BodyEmitter::emitLoop(gfir::LoopOp loop) {
+  Block &body = loop.getBody().front();
+  const unsigned carried =
+      static_cast<unsigned>(loop.getInitial().size());
+  if (body.getNumArguments() != carried + 1 || loop.getNumResults() != carried + 1)
+    return loop.emitOpError() << "loop shape is not carried values and flag";
+  SmallVector<std::string> variables;
+  SmallVector<std::string> types;
+  for (Value initial : loop.getInitial()) {
+    auto type = emitter.type(initial.getType(), loop);
+    auto expression = value(initial);
+    if (failed(type) || failed(expression))
+      return failure();
+    const std::string name = "pyc_v" + std::to_string(next_++);
+    out << "    " << *type << ' ' << name << " = " << *expression << ";\n";
+    variables.push_back(name);
+    types.push_back(*type);
+  }
+  const std::string natural = "pyc_v" + std::to_string(next_++);
+  const std::string ordinal = "pyc_i" + std::to_string(next_++);
+  out << "    bool " << natural << " = true;\n"
+      << "    for (std::int64_t " << ordinal << " = 0; " << ordinal << " < "
+      << loop.getTripCount() << "; ++" << ordinal << ") {\n";
+  expressions_[body.getArgument(0)] = ordinal;
+  for (unsigned index = 0; index < carried; ++index) {
+    const std::string entry = "pyc_v" + std::to_string(next_++);
+    out << "      const " << types[index] << ' ' << entry << " = "
+        << variables[index] << ";\n";
+    expressions_[body.getArgument(index + 1)] = entry;
+  }
+  for (Operation &op : body) {
+    if (auto step = dyn_cast<gfir::StepOp>(op)) {
+      SmallVector<std::string> next;
+      for (Value carriedValue : step.getValues()) {
+        auto expression = BodyEmitter::value(carriedValue);
+        if (failed(expression))
+          return failure();
+        next.push_back(*expression);
+      }
+      if (Value stop = step.getBreakIf()) {
+        auto expression = BodyEmitter::value(stop);
+        if (failed(expression))
+          return failure();
+        out << "      " << natural << " = !((" << *expression
+            << ").toBool());\n";
+      }
+      for (unsigned index = 0; index < carried; ++index)
+        out << "      " << variables[index] << " = " << next[index] << ";\n";
+      if (step.getBreakIf())
+        out << "      if (!" << natural << ") break;\n";
+      continue;
+    }
+    if (auto write = dyn_cast<gfir::WriteOp>(op)) {
+      if (failed(emitWrite(write)))
+        return failure();
+      continue;
+    }
+    if (auto effect = dyn_cast<gfir::EffectOp>(op)) {
+      if (failed(emitEffect(effect)))
+        return failure();
+      continue;
+    }
+    if (auto guard = dyn_cast<gfir::GuardOp>(op)) {
+      auto condition = value(guard.getPredicate());
+      if (failed(condition))
+        return failure();
+      out << "      if (!(" << *condition << ").toBool()) return false;\n";
+      continue;
+    }
+    if (op.getNumResults() != 0 ||
+        isa<gfir::CallOp, func::CallOp, gfir::IfOp, gfir::LoopOp>(op)) {
+      if (failed(materialize(&op)))
+        return failure();
+      continue;
+    }
+    return op.emitOpError() << "loop statement is not supported by structured "
+                               "flow";
+  }
+  out << "    }\n";
+  for (auto [index, result] : llvm::enumerate(loop.getResults())) {
+    auto resultType = emitter.type(result.getType(), loop);
+    if (failed(resultType))
+      return failure();
+    if (index < carried)
+      define(result, *resultType, variables[index]);
+    else
+      define(result, *resultType,
+             *resultType + "(" + natural + " ? 1u : 0u)");
+  }
+  return success();
 }
 
 LogicalResult StructuredEmitter::emitRule(DefinitionFacts &definition,

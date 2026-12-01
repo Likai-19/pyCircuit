@@ -1713,6 +1713,249 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
   }
   return success();
 };
+      // `for name in range(N): ...` with a closed N. The locals the body
+      // rebinds are carried through sac.loop, the loop variable is the
+      // ordinal, and the loop ends with one natural flag. break, continue,
+      // for/else and a return inside the body stay outside this slice.
+      std::function<LogicalResult(const AstNode &, OpBuilder &,
+                                  llvm::StringMap<Value> &,
+                                  llvm::StringSet<> &)>
+          lowerLoop = [&](const AstNode &loopStatement, OpBuilder &loopAt,
+                          llvm::StringMap<Value> &loopValues,
+                          llvm::StringSet<> &loopLocals) -> LogicalResult {
+        AstNode iter = loopStatement.child("iter");
+        // range is the builtin, not a pycircuit marker: match it by Name.
+        if (iter.kind() != "Call" || iter.child("func").kind() != "Name" ||
+            iter.child("func").string("id") != "range" ||
+            lexicallyShadowed(iter.child("func"), "range") ||
+            iter.array("args").size() != 1 || !iter.array("keywords").empty())
+          return error() << "a structured loop requires range(N) with one "
+                            "closed trip count";
+        if (!loopStatement.array("orelse").empty())
+          return error() << "a structured loop does not support for/else";
+        AstNode target = loopStatement.child("target");
+        if (target.kind() != "Name")
+          return error() << "a structured loop target must be a Name";
+        StringRef variable = target.string("id");
+        auto tripExpr = staticExpr(iter.item("args", 0), decl.symbol);
+        if (failed(tripExpr))
+          return failure();
+        ac::HardwareAnalysis analysis(*body);
+        auto tripValue = analysis.evaluateStatic(
+            *tripExpr, {}, loopAt.getBlock()->getParentOp());
+        int64_t trips = 0;
+        if (failed(tripValue) ||
+            !dyn_cast<ac::MathIntAttr>(*tripValue) ||
+            dyn_cast<ac::MathIntAttr>(*tripValue)
+                    .getCanonicalValue()
+                    .getAsInteger(10, trips) ||
+            trips < 0)
+          return error() << "a structured loop trip count must be a closed "
+                            "nonnegative integer";
+        // The statements of the loop body hang off the For node itself.
+        AstNode bodyNode = loopStatement;
+        // Every Name the body rebinds, through its ifs.
+        llvm::StringSet<> rebound;
+        std::function<LogicalResult(const AstNode &)> scan =
+            [&](const AstNode &stmt) -> LogicalResult {
+          StringRef kind = stmt.kind();
+          if (docstring(stmt) || kind == "Pass" || kind == "Expr" ||
+              kind == "Assert")
+            return success();
+          if (kind == "Assign" || kind == "AnnAssign") {
+            size_t count = kind == "Assign" ? stmt.array("targets").size() : 1;
+            for (size_t t = 0; t < count; ++t) {
+              AstNode leaf = kind == "Assign" ? stmt.item("targets", t)
+                                              : stmt.child("target");
+              StringRef root = assignmentRoot(leaf);
+              if (root.empty() || leaf.kind() == "Tuple")
+                return error() << "a structured loop rebinds ordinary Names "
+                                  "or their projections only";
+              rebound.insert(root);
+            }
+            return success();
+          }
+          if (kind == "If") {
+            for (size_t k = 0; k < stmt.array("body").size(); ++k)
+              if (failed(scan(stmt.item("body", k))))
+                return failure();
+            for (size_t k = 0; k < stmt.array("orelse").size(); ++k)
+              if (failed(scan(stmt.item("orelse", k))))
+                return failure();
+            return success();
+          }
+          if (kind == "For")
+            return error() << "a nested structured loop is not supported yet";
+          return error() << "unsupported statement inside a structured loop: '"
+                         << kind << "'";
+        };
+        for (size_t k = 0; k < bodyNode.array("body").size(); ++k)
+          if (failed(scan(bodyNode.item("body", k))))
+            return failure();
+        if (rebound.contains(variable))
+          return error() << "a structured loop cannot rebind its variable";
+        // A rebound state is stored in place; a rebound local that is bound
+        // before the loop is carried.
+        SmallVector<StringRef> carried;
+        SmallVector<StringRef> reboundNames;
+        for (const auto &entry : rebound)
+          reboundNames.push_back(entry.first());
+        llvm::sort(reboundNames);
+        for (StringRef name : reboundNames) {
+          if (states.contains(name))
+            continue;
+          if (!loopValues.contains(name))
+            return error() << "a loop-rebound local '" << name
+                           << "' must be bound before the loop";
+          carried.push_back(name);
+        }
+        llvm::sort(carried);
+        SmallVector<Value> initial;
+        SmallVector<Type> resultTypes;
+        for (StringRef name : carried) {
+          initial.push_back(loopValues.lookup(name));
+          resultTypes.push_back(loopValues.lookup(name).getType());
+        }
+        resultTypes.push_back(bits(1, loopStatement, decl.symbol));
+        Location loopLoc = loopStatement.location(b.getContext(), source.path);
+        Operation *loop = createOp(
+            loopAt, loopLoc, "sac.loop", initial, resultTypes,
+            {loopAt.getNamedAttr("trip_count",
+                                 loopAt.getI64IntegerAttr(trips))},
+            1);
+        Block *body = new Block();
+        loop->getRegion(0).push_back(body);
+        Value ordinal = body->addArgument(b.getI64Type(), loopLoc);
+        llvm::StringMap<Value> bodyValues(loopValues);
+        for (auto [name, value] : llvm::zip(carried, initial)) {
+          Value argument = body->addArgument(value.getType(), value.getLoc());
+          bodyValues[name] = argument;
+          auto facts = valueInfo(value);
+          facts.value = argument;
+          recordValueInfo(std::move(facts));
+          if (fixedValues.contains(value))
+            fixedValues.insert(argument);
+        }
+        OpBuilder bodyAt = OpBuilder::atBlockEnd(body);
+        // The ordinal covers every trip index.
+        unsigned ordinalWidth = 1;
+        while (trips > (int64_t(1) << ordinalWidth))
+          ++ordinalWidth;
+        Operation *index = createOp(
+            bodyAt, loopLoc, "sac.ordinal", {ordinal},
+            {bits(ordinalWidth, target, decl.symbol)}, {});
+        std::optional<Value> outerVariable;
+        if (loopValues.contains(variable)) {
+          outerVariable = loopValues.lookup(variable);
+          bodyValues.erase(variable);
+        }
+        bodyValues[variable] = index->getResult(0);
+        llvm::StringSet<> bodyLocals(loopLocals);
+        // The loop body's statements: assignments, ifs, asserts and calls.
+        for (size_t k = 0; k < bodyNode.array("body").size(); ++k) {
+          AstNode stmt = bodyNode.item("body", k);
+          if (docstring(stmt) || stmt.kind() == "Pass")
+            continue;
+          if (stmt.kind() == "If") {
+            if (failed(emitRuleIf(stmt, bodyAt, bodyValues, bodyLocals)))
+              return failure();
+            continue;
+          }
+          if (stmt.kind() == "Expr") {
+            AstNode call = stmt.child("value");
+            if (call.kind() == "Call") {
+              auto invocation = methodCall(call, bodyAt, bodyValues);
+              if (failed(invocation))
+                return failure();
+              if (invocation->has_value())
+                continue;
+            }
+            return error() << "a structured loop body takes call effects "
+                              "only";
+          }
+          if (stmt.kind() == "Assign" &&
+              stmt.array("targets").size() == 1 &&
+              stmt.item("targets", 0).kind() != "Name") {
+            if (failed(lowerProjection(stmt.item("targets", 0),
+                                       stmt.child("value"), bodyAt, bodyValues,
+                                       stmt)))
+              return failure();
+            continue;
+          }
+          if ((stmt.kind() != "Assign" && stmt.kind() != "AnnAssign") ||
+              (stmt.kind() == "Assign" &&
+               stmt.array("targets").size() != 1) ||
+              !stmt.child("value"))
+            return error() << "unsupported structured loop statement '"
+                           << stmt.kind() << "'";
+          StringRef name = stmt.kind() == "AnnAssign"
+                               ? stmt.child("target").string("id")
+                               : stmt.item("targets", 0).string("id");
+          if (states.contains(name)) {
+            auto converted = lowerBoundExpression(
+                stmt.child("value"), ownerBoundary(states.lookup(name)),
+                bodyAt, decl.symbol, bodyValues, instances);
+            if (failed(converted))
+              return failure();
+            auto exact = exactType(
+                *converted, ownerBoundary(states.lookup(name)).contract().type,
+                stmt.child("value"), bodyAt);
+            if (failed(exact))
+              return failure();
+            createOp(bodyAt, stmt.location(b.getContext(), source.path),
+                     "sac.store", {bodyValues.lookup(name), *exact}, {}, {});
+            continue;
+          }
+          if (!bodyValues.contains(name))
+            return error() << "a loop-rebound local '" << name
+                           << "' must be bound before the loop";
+          auto value = [&]() -> FailureOr<Value> {
+            if (stmt.child("value").kind() == "Call") {
+              auto invocation = methodCall(stmt.child("value"), bodyAt,
+                                           bodyValues);
+              if (failed(invocation))
+                return failure();
+              if (invocation->has_value()) {
+                if (invocation->value().size() != 1)
+                  return error() << "a loop body assignment requires one "
+                                  "result";
+                return invocation->value().front();
+              }
+            }
+            return expression(stmt.child("value"), bodyAt, decl.symbol,
+                              bodyValues, instances);
+          }();
+          if (failed(value))
+            return failure();
+          if (bodyValues.lookup(name).getType() != value->getType())
+            return error() << "a loop-carried local '" << name
+                           << "' changes its hardware type";
+          bodyValues[name] = *value;
+        }
+        SmallVector<Value> next;
+        for (StringRef name : carried)
+          next.push_back(bodyValues.lookup(name));
+        createOp(bodyAt, loopLoc, "sac.step", next, {},
+                 {bodyAt.getNamedAttr(
+                     "operandSegmentSizes",
+                     b.getDenseI32ArrayAttr(
+                         {static_cast<int32_t>(next.size()), 0}))});
+        // The carried results keep the provenance of their initial values.
+        for (auto [position, name] : llvm::enumerate(carried)) {
+          Value result = loop->getResult(position);
+          auto facts = valueInfo(initial[position]);
+          facts.value = result;
+          recordValueInfo(std::move(facts));
+          if (fixedValues.contains(initial[position]))
+            fixedValues.insert(result);
+          loopValues[name] = result;
+        }
+        if (outerVariable)
+          loopValues[variable] = *outerVariable;
+        else
+          loopValues.erase(variable);
+        return success();
+      };
       for (size_t statementIndex = 0;
            statementIndex < declaration.array("body").size();
            ++statementIndex) {
@@ -1821,10 +2064,23 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
                                 "matching its declared results";
             for (size_t index = 0; index < callable.results.size(); ++index) {
               AstNode elementNode = valueNode.item("elts", index);
-              auto value = lowerBoundExpression(
-                  elementNode,
-                  BindingBoundary{callable.resultContracts[index], true},
-                  inside, decl.symbol, values, instances);
+              // An element that is a Method call binds like a single result.
+              auto value = [&]() -> FailureOr<Value> {
+                if (elementNode.kind() == "Call") {
+                  auto invocation = methodCall(elementNode, inside, values);
+                  if (failed(invocation))
+                    return failure();
+                  if (invocation->has_value()) {
+                    if (invocation->value().size() != 1)
+                      return error() << "a tuple element requires one result";
+                    return invocation->value().front();
+                  }
+                }
+                return lowerBoundExpression(
+                    elementNode,
+                    BindingBoundary{callable.resultContracts[index], true},
+                    inside, decl.symbol, values, instances);
+              }();
               if (failed(value))
                 return failure();
               auto exact = exactType(*value, callable.results[index],
@@ -1862,6 +2118,11 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
           continue;
         }
 
+        if (statement.kind() == "For") {
+          if (failed(lowerLoop(statement, inside, values, locals)))
+            return failure();
+          continue;
+        }
         AstNode target, rhs;
         if (statement.kind() == "Assign" &&
             statement.array("targets").size() == 1) {
