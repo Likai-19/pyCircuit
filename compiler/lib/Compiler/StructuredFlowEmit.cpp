@@ -953,6 +953,24 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
   }
   if (auto map = dyn_cast<ac::TableMapOp>(op))
     return emitTableMap(map);
+  if (auto view = dyn_cast<ac::TableViewOp>(op)) {
+    auto inputTable = cast<ac::TableType>(view.getInput().getType());
+    auto resultTable = cast<ac::TableType>(view.getResult().getType());
+    // The source emits identity Table views whose static extent exprs differ
+    // only in provenance; compare element types exactly and extents by value.
+    auto inputExtents = emitter.extents(inputTable, view);
+    auto resultExtents = emitter.extents(resultTable, view);
+    if (inputTable.getElementType() != resultTable.getElementType() ||
+        failed(inputExtents) || failed(resultExtents) ||
+        *inputExtents != *resultExtents)
+      return view.emitOpError()
+             << "structured flow supports identity Table views only";
+    auto table = value(view.getInput());
+    if (failed(table))
+      return failure();
+    define(view.getResult(), *table);
+    return success();
+  }
   return op->emitOpError() << "operation is not supported by structured flow";
 }
 
