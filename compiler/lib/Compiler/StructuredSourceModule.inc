@@ -273,6 +273,14 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // itself binds the child's outputs: the Name still names the child for
   // method calls.
   llvm::StringMap<Value> instanceHandles;
+  // A queue's raw sides bind once the whole graph exists: a binding may
+  // read a child the source declares later, which the graph region admits.
+  struct PendingQueueSides {
+    Operation *queue;
+    SmallVector<std::optional<AstNode>, 3> sides;
+    Type payload;
+  };
+  SmallVector<PendingQueueSides, 0> pendingQueueSides;
   auto structuredModuleCall = [&](const AstNode &call,
                                   llvm::StringMap<Value> &values)
       -> FailureOr<SmallVector<Value>> {
@@ -503,45 +511,23 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     auto latency = configuration(latencyExpr, 1);
     if (failed(depth) || failed(latency))
       return failure();
-    SmallVector<Value> bindings;
     SmallVector<int32_t> segments;
-    auto raw = [&](std::optional<AstNode> node,
-                   Type expected) -> LogicalResult {
-      if (!node) {
-        segments.push_back(0);
-        return success();
-      }
-      auto value = expression(*node, at, decl.symbol, callValues, instances);
-      if (failed(value))
-        return failure();
-      // The verifier requires the exact element type on in_data; a Bits
-      // value that differs only in provenance is retyped with an identity.
-      if (expected && (*value).getType() != expected) {
-        auto converted = exactType(*value, expected, *node, at);
-        if (failed(converted))
-          return failure();
-        *value = *converted;
-      }
-      bindings.push_back(*value);
-      segments.push_back(1);
-      return success();
-    };
-    if (failed(raw(inValidNode, Type())) ||
-        failed(raw(inDataNode, *payload)) ||
-        failed(raw(outReadyNode, Type())))
-      return failure();
-    return createOp(
-               at, call.location(b.getContext(), source.path), "sac.queue",
-               bindings,
-               {ac::QueueType::get(b.getContext(), *payload)},
-               {at.getNamedAttr("sym_name", at.getStringAttr(name)),
-                at.getNamedAttr("element", TypeAttr::get(*payload)),
-                at.getNamedAttr("depth", at.getI64IntegerAttr(*depth)),
-                at.getNamedAttr("latency", at.getI64IntegerAttr(*latency)),
-                at.getNamedAttr("policy", at.getStringAttr(policy)),
-                at.getNamedAttr("operandSegmentSizes",
-                                b.getDenseI32ArrayAttr(segments))})
-        ->getResult(0);
+    SmallVector<std::optional<AstNode>, 3> sides{inValidNode, inDataNode,
+                                                 outReadyNode};
+    for (const auto &side : sides)
+      segments.push_back(side ? 1 : 0);
+    Operation *queue = createOp(
+        at, call.location(b.getContext(), source.path), "sac.queue", {},
+        {ac::QueueType::get(b.getContext(), *payload)},
+        {at.getNamedAttr("sym_name", at.getStringAttr(name)),
+         at.getNamedAttr("element", TypeAttr::get(*payload)),
+         at.getNamedAttr("depth", at.getI64IntegerAttr(*depth)),
+         at.getNamedAttr("latency", at.getI64IntegerAttr(*latency)),
+         at.getNamedAttr("policy", at.getStringAttr(policy)),
+         at.getNamedAttr("operandSegmentSizes",
+                         b.getDenseI32ArrayAttr(segments))});
+    pendingQueueSides.push_back({queue, sides, *payload});
+    return queue->getResult(0);
   };
 
   // A storage memory allocation declares one sac.memory resource:
@@ -2392,6 +2378,28 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
         binding->results.clear();
       }
     }
+  }
+  for (PendingQueueSides &pending : pendingQueueSides) {
+    auto values = expressionValues();
+    SmallVector<Value> operands;
+    for (auto [index, side] : llvm::enumerate(pending.sides)) {
+      if (!side)
+        continue;
+      // The verifier requires the exact element type on in_data; a Bits
+      // value that differs only in provenance is retyped with an identity.
+      Type expected = index == 1 ? pending.payload : Type();
+      auto value = expression(*side, at, decl.symbol, values, instances, expected);
+      if (failed(value))
+        return failure();
+      if (expected && (*value).getType() != expected) {
+        auto converted = exactType(*value, expected, *side, at);
+        if (failed(converted))
+          return failure();
+        value = converted;
+      }
+      operands.push_back(*value);
+    }
+    pending.queue->setOperands(operands);
   }
   createOp(at, decl.node.location(b.getContext(), source.path), "sac.yield",
            moduleOutputs, {}, {});
