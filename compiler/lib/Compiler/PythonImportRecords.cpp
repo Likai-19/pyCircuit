@@ -3457,6 +3457,29 @@ FailureOr<Value> Importer::expression(
     llvm::StringMap<SmallVector<Value>> *captures) {
   if (!captures && activeRule && activeRule->outputs)
     captures = activeRule->outputs;
+  // Structured source reads a Rule of the enclosing Module as its result of
+  // this cycle, one sac.result per read. Rule bodies and helpers keep the
+  // ordinary visibility checks.
+  if (structuredSource && node.kind() == "Name" && activeBehavioralDecl &&
+      !activeSourceEffects && !activeValueHelper && !activeHelperFrame) {
+    StringRef name = node.string("id");
+    auto *binding = nestedRuleBinding(name);
+    auto &moduleRules = sourceRules[activeBehavioralDecl->node.string("name")];
+    auto rule = moduleRules.find(name);
+    // The Rule's declared results are known before its body is lowered.
+    if (binding && rule != moduleRules.end()) {
+      if (rule->second.results.size() != 1)
+        return mlir::emitError(node.location(b.getContext(), source.path))
+               << "a Rule read as a value requires exactly one result: '"
+               << name << "'";
+      return createOp(at, node.location(b.getContext(), source.path),
+                      "sac.result", {}, {rule->second.results.front()},
+                      {at.getNamedAttr("rule",
+                                       FlatSymbolRefAttr::get(b.getContext(), name)),
+                       at.getNamedAttr("ordinal", b.getI64IntegerAttr(0))})
+          ->getResult(0);
+    }
+  }
   if (node.kind() == "Name" &&
       failed(requireNestedRuleDataVisible(node.string("id"), node))) return failure();
   if (node.kind() == "Attribute" || node.kind() == "Subscript")

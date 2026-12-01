@@ -1,3 +1,8 @@
+namespace {
+// Suffix of the capture key that carries a named instance's handle.
+constexpr char kInstanceHandleSuffix[] = "#handle";
+} // namespace
+
 LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // This is an alternate emission backend for the already prepared source
   // declaration.  All types, literal widths, binding boundaries and expression
@@ -264,6 +269,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // states, a local may be rebound by a later module call result; the graph
   // keeps both SSA values.
   llvm::StringSet<> moduleLocals;
+  // Every named child instance keeps its handle here, even when the Name
+  // itself binds the child's outputs: the Name still names the child for
+  // method calls.
+  llvm::StringMap<Value> instanceHandles;
   auto structuredModuleCall = [&](const AstNode &call,
                                   llvm::StringMap<Value> &values)
       -> FailureOr<SmallVector<Value>> {
@@ -746,6 +755,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (failed(call))
           return failure();
         results.assign(call->begin(), call->end());
+        if (call->size() == targets.size() + 1)
+          instanceHandles[targets.front().string("id")] = call->front();
       } else {
         auto value = expression(rhs, at, decl.symbol, values, instances);
         if (failed(value))
@@ -1108,19 +1119,55 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       return error() << "the initial SAC slice supports nested Rules without "
                         "explicit parameters";
 
+    // A callable captures the module values and states its body and guard
+    // name, nothing else: an unused capture could bar a Method from the
+    // emitter's input-and-literal contract.
+    llvm::StringSet<> used;
+    std::function<void(const AstNode &)> collectNames =
+        [&](const AstNode &node) {
+      if (!node)
+        return;
+      if (node.kind() == "Name")
+        used.insert(node.string("id"));
+      for (NamedAttribute field : node.fields()) {
+        if (auto child = dyn_cast<DictionaryAttr>(field.getValue())) {
+          if (child.getAs<StringAttr>("kind"))
+            collectNames(node.child(field.getName().getValue()));
+        } else if (auto children = dyn_cast<ArrayAttr>(field.getValue())) {
+          for (size_t k = 0; k < children.size(); ++k)
+            if (auto child = dyn_cast<DictionaryAttr>(children[k]);
+                child && child.getAs<StringAttr>("kind"))
+              collectNames(node.item(field.getName().getValue(), k));
+        }
+      }
+    };
+    collectNames(declaration);
+    collectNames(callable.syntax.guard);
     SmallVector<std::pair<std::string, Value>> captures;
     SmallVector<StringRef> valueNames;
     for (const auto &entry : moduleValues)
-      valueNames.push_back(entry.first());
+      if (used.contains(entry.first()))
+        valueNames.push_back(entry.first());
     llvm::sort(valueNames);
     for (StringRef name : valueNames)
       captures.push_back({name.str(), moduleValues.lookup(name)});
     SmallVector<StringRef> stateNames;
     for (const auto &entry : stateHandles)
-      stateNames.push_back(entry.first());
+      if (used.contains(entry.first()))
+        stateNames.push_back(entry.first());
     llvm::sort(stateNames);
     for (StringRef name : stateNames)
       captures.push_back({name.str(), stateHandles.lookup(name)});
+    SmallVector<StringRef> instanceNames;
+    for (const auto &entry : instanceHandles)
+      instanceNames.push_back(entry.first());
+    llvm::sort(instanceNames);
+    // The handle travels under a key of its own: the Name itself may
+    // bind the instance's outputs and is captured separately.
+    for (StringRef name : instanceNames)
+      if (used.contains(name))
+        captures.push_back({name.str() + kInstanceHandleSuffix,
+                           instanceHandles.lookup(name)});
     SmallVector<Type> captureTypes;
     for (const auto &capture : captures)
       captureTypes.push_back(capture.second.getType());
@@ -1172,9 +1219,18 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (input.fixedBits)
           fixedValues.insert(argument);
       }
+      // A captured instance handle sits apart from the Name, which may
+      // bind that instance's outputs.
+      llvm::StringMap<Value> ruleInstances;
       for (auto [index, capture] : llvm::enumerate(captures)) {
         Value argument = block->addArgument(
             capture.second.getType(), capture.second.getLoc());
+        StringRef captureName = capture.first;
+        if (captureName.ends_with(kInstanceHandleSuffix)) {
+          ruleInstances[captureName.drop_back(sizeof(kInstanceHandleSuffix) - 1)] =
+              argument;
+          continue;
+        }
         values[capture.first] = argument;
         if (!stateHandles.contains(capture.first)) {
           auto facts = valueInfo(capture.second);
@@ -1280,14 +1336,27 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             call.child("func").child("value").string("id");
         StringRef methodName = call.child("func").string("attr");
         auto receiver = callValues.find(receiverName);
+        // A Name bound to a child's outputs still names the child: its
+        // handle is captured apart.
+        auto instance = isa_and_nonnull<ac::ModuleRefType>(
+                             receiver != callValues.end()
+                                 ? receiver->second.getType()
+                                 : Type())
+                           ? ruleInstances.end()
+                           : ruleInstances.find(receiverName);
+        if (receiver == callValues.end() && instance == ruleInstances.end())
+          return std::optional<SmallVector<Value>>{};
+        Value receiverValue = instance != ruleInstances.end()
+                                  ? instance->second
+                                  : receiver->second;
         auto refType =
-            dyn_cast<ac::ModuleRefType>(receiver->second.getType());
+            dyn_cast<ac::ModuleRefType>(receiverValue.getType());
         if (!refType) {
           // A memory handle's fixed interfaces: request proposes a read of
           // the address, write stores the data, result yields the committed
           // response.
           if (auto memoryType =
-                  dyn_cast<ac::PrimitiveType>(receiver->second.getType())) {
+                  dyn_cast<ac::PrimitiveType>(receiverValue.getType())) {
             Type element = memoryType.getPayload();
             SmallVector<Type> argTypes, resultTypes;
             if (methodName == "request") {
@@ -1327,11 +1396,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             for (Type &argument : argTypes)
               if (!argument)
                 argument = actuals[&argument - argTypes.data()].getType();
-            SmallVector<Type> callInputs{receiver->second.getType()};
+            SmallVector<Type> callInputs{receiverValue.getType()};
             llvm::append_range(callInputs, argTypes);
             FunctionType callType = FunctionType::get(b.getContext(),
                                                       callInputs, resultTypes);
-            SmallVector<Value> operands{receiver->second};
+            SmallVector<Value> operands{receiverValue};
             llvm::append_range(operands, actuals);
             Operation *invocation = createOp(
                 callAt, call.location(b.getContext(), source.path),
@@ -1356,7 +1425,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           // A queue handle's fixed interfaces: push stages the payload,
           // pop and peek yield it, status yields the three raw views.
           auto queueType =
-              dyn_cast<ac::QueueType>(receiver->second.getType());
+              dyn_cast<ac::QueueType>(receiverValue.getType());
           if (!queueType)
             return std::optional<SmallVector<Value>>{};
           Type payload = queueType.getPayload();
@@ -1390,11 +1459,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               return failure();
             actuals.push_back(*converted);
           }
-          SmallVector<Type> callInputs{receiver->second.getType()};
+          SmallVector<Type> callInputs{receiverValue.getType()};
           llvm::append_range(callInputs, argTypes);
           FunctionType callType = FunctionType::get(b.getContext(),
                                                     callInputs, resultTypes);
-          SmallVector<Value> operands{receiver->second};
+          SmallVector<Value> operands{receiverValue};
           llvm::append_range(operands, actuals);
           Operation *invocation = createOp(
               callAt, call.location(b.getContext(), source.path),
@@ -1458,14 +1527,14 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             return failure();
           actuals.push_back(*actual);
         }
-        SmallVector<Type> callInputs{receiver->second.getType()};
+        SmallVector<Type> callInputs{receiverValue.getType()};
         // The call signature follows the evaluated actuals: declared types
         // that differ only in provenance stay distinct MLIR types.
         for (Value actual : actuals)
           callInputs.push_back(actual.getType());
         FunctionType callType = FunctionType::get(b.getContext(), callInputs,
                                                   methodType.getResults());
-        SmallVector<Value> operands{receiver->second};
+        SmallVector<Value> operands{receiverValue};
         llvm::append_range(operands, actuals);
         Operation *invocation = createOp(
             callAt, call.location(b.getContext(), source.path), "sac.call",
