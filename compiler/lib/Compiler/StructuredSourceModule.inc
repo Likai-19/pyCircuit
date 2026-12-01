@@ -1273,6 +1273,49 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
       }
       if (armStatement.kind() == "Expr") {
         AstNode armCall = armStatement.child("value");
+        if (armCall.kind() == "Call" &&
+            (intrinsic(armCall.child("func"), "log") ||
+             intrinsic(armCall.child("func"), "report"))) {
+          SmallVector<AstNode, 4> items;
+          DictionaryAttr spec;
+          StringRef kind;
+          if (failed(buildObservation(armStatement, items, spec, kind)))
+            return failure();
+          SmallVector<Value> observed;
+          for (AstNode item : items) {
+            auto observedValue = [&]() -> FailureOr<Value> {
+              if (item.kind() == "Call") {
+                auto invocation = methodCall(item, armAt, armValues);
+                if (failed(invocation))
+                  return failure();
+                if (invocation->has_value()) {
+                  if (invocation->value().size() != 1)
+                    return error()
+                           << "an observed Method call requires one result";
+                  return invocation->value().front();
+                }
+              }
+              return lowerObservationValue(item, armAt, decl.symbol,
+                                           armValues, instances);
+            }();
+            if (failed(observedValue))
+              return failure();
+            observed.push_back(*observedValue);
+          }
+          createOp(
+              armAt, armStatement.location(b.getContext(), source.path),
+              "sac.effect", observed, {},
+              {armAt.getNamedAttr("kind", armAt.getStringAttr(kind)),
+               armAt.getNamedAttr("spec", spec),
+               armAt.getNamedAttr(
+                   "site",
+                   sourceOccurrence(armAt, decl.symbol, armStatement)
+                       .getAs<DictionaryAttr>("site")),
+               armAt.getNamedAttr(
+                   "location",
+                   sourceSpan(armAt, source.path, armStatement))});
+          continue;
+        }
         if (armCall.kind() != "Call")
           return error() << "structured Rule if arms support assignments, "
                           "asserts and call effects";
@@ -1543,6 +1586,27 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
         } else {
           return error() << "unsupported SAC Rule statement '"
                          << statement.kind() << "'";
+        }
+        // A Tuple target unpacks one multi-result call into ordinary locals.
+        if (target.kind() == "Tuple" && rhs && rhs.kind() == "Call") {
+          auto invocation = methodCall(rhs, inside, values);
+          if (failed(invocation))
+            return failure();
+          if (!invocation->has_value() ||
+              invocation->value().size() != target.array("elts").size())
+            return error()
+                   << "a tuple assignment requires a matching multi-result "
+                      "call";
+          for (size_t element = 0; element < target.array("elts").size();
+               ++element) {
+            AstNode leaf = target.item("elts", element);
+            if (leaf.kind() != "Name")
+              return error()
+                     << "tuple assignment requires ordinary Name targets";
+            values[leaf.string("id")] = invocation->value()[element];
+            locals.insert(leaf.string("id"));
+          }
+          continue;
         }
         if (target.kind() != "Name" || !rhs)
           return error() << "the initial SAC Rule slice assigns ordinary Names";

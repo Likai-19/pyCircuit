@@ -716,6 +716,69 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
   if (auto call = dyn_cast<gfir::CallOp>(op); call && (rule || method)) {
     if (!call.getInterfaceAttr())
       return call.emitOpError() << "module evaluation is only valid in the graph";
+    // A queue receiver inside an ordered body stages its transfer; the
+    // transfer itself lands when the module commits the cycle.
+    if (isa<ac::QueueType>(call.getReceiver().getType())) {
+      StringRef queueInterface = call.getInterfaceAttr().getValue();
+      Value queueReceiver = call.getReceiver();
+      while (auto argument = dyn_cast<BlockArgument>(queueReceiver)) {
+        auto captured = captures_.find(argument);
+        if (captured == captures_.end())
+          break;
+        queueReceiver = captured->second;
+      }
+      auto queueOp =
+          dyn_cast_or_null<gfir::QueueOp>(queueReceiver.getDefiningOp());
+      if (!queueOp)
+        return call.emitOpError()
+               << "queue access receiver is not a local queue";
+      auto queueFound = definition.queueIndices.find(queueOp);
+      if (queueFound == definition.queueIndices.end())
+        return call.emitOpError() << "queue access receiver is not local";
+      QueueFacts &queue = definition.queues[queueFound->second];
+      if (queueInterface == "push") {
+        if (call.getInputs().size() != 1)
+          return call.emitOpError() << "queue push requires one input";
+        auto expression = value(call.getInputs().front());
+        if (failed(expression))
+          return failure();
+        out << "    " << queue.member << ".stage_push(" << *expression
+            << ");\n";
+        return success();
+      }
+      if (queueInterface == "pop" || queueInterface == "peek") {
+        if (call.getOutputs().size() != 1)
+          return call.emitOpError() << "queue " << queueInterface
+                                    << " requires one result";
+        if (queueInterface == "pop")
+          out << "    " << queue.member << ".stage_pop();\n";
+        define(call.getOutputs().front(), queue.member + ".data()");
+        return success();
+      }
+      if (queueInterface == "status") {
+        std::string outReady = "pyc_false";
+        if (queueOp.getOutReady()) {
+          auto outer = definition.inputExpressions.find(queueOp.getOutReady());
+          if (outer != definition.inputExpressions.end())
+            outReady = outer->second;
+          else {
+            auto expression = value(queueOp.getOutReady());
+            if (failed(expression))
+              return failure();
+            outReady = *expression;
+          }
+        }
+        if (call.getOutputs().size() != 3)
+          return call.emitOpError() << "queue status requires three results";
+        define(call.getOutputs()[0],
+               queue.member + ".ready(" + outReady + ")");
+        define(call.getOutputs()[1], queue.member + ".valid()");
+        define(call.getOutputs()[2], queue.member + ".data()");
+        return success();
+      }
+      return call.emitOpError() << "unknown queue interface '"
+                                << queueInterface << "'";
+    }
     DefinitionFacts *target = &definition;
     std::string receiver;
     if (!call.getSelfAttr()) {
@@ -1449,12 +1512,9 @@ LogicalResult StructuredEmitter::prepare() {
   }
   observationCount_ = observationTotal(
       definitions_[program.rootIndex]);
-  for (DefinitionFacts &definition : definitions_) {
-    for (StateFacts &state : definition.states)
-      if (state.writers.size() > 1)
-        return state.op.emitOpError()
-               << "structured flow does not yet implement multi-writer state logs";
-  }
+  // No multi-writer restriction: like the routed flow, a cell's candidate
+  // opens on the first write and later rules write the same cell in their
+  // own sequential transactions.
   return success();
 }
 
@@ -1524,6 +1584,10 @@ LogicalResult StructuredEmitter::collectTransactionCells(
         call.emitOpError() << "module evaluation is invalid in a transaction";
         return failure();
       }
+      // A queue access stages its own transfer; the queue commits it on the
+      // same edge and contributes no transaction cell here.
+      if (isa<ac::QueueType>(call.getReceiver().getType()))
+        continue;
       DefinitionFacts *target = &owner;
       std::string receiver = object.str();
       if (!call.getSelfAttr()) {
@@ -1863,6 +1927,11 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
   for (MethodFacts &method : definition.methods)
     if (failed(emitMethod(definition, method, out)))
       return failure();
+  // Child instance handles stay public: a parent's transaction cells reach
+  // through them, like the public cell accessors.
+  for (ChildFacts &child : definition.children)
+    out << "  std::shared_ptr<" << definitions_[child.callee].type << "> "
+        << child.member << ";\n";
   out << "private:\n";
   for (RuleFacts &rule : definition.rules)
     for (auto [index, result] :
@@ -1873,9 +1942,6 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
       out << "  " << *resultType << ' ' << rule.function << "_result_" << index
           << "{};\n";
     }
-  for (ChildFacts &child : definition.children)
-    out << "  std::shared_ptr<" << definitions_[child.callee].type << "> "
-        << child.member << ";\n";
   for (Value argument : module.getBody().front().getArguments()) {
     auto ref = dyn_cast<ac::ModuleRefType>(argument.getType());
     if (!ref)

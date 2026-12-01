@@ -117,22 +117,47 @@ public:
       queue_.Pop();
     if (push_)
       queue_.Write(std::move(push_));
+    // Rule- and method-staged transfers land on the same edge, after the
+    // bound input side.
+    if (stagedPop_)
+      queue_.Pop();
+    for (const T &staged : stagedPushes_)
+      queue_.Write(Wrap(staged));
     queue_.Work();
     pop_ = false;
+    stagedPop_ = false;
+    stagedPushes_.clear();
   }
+
+  // One staged transfer from an ordered body: push queues the payload and
+  // pop removes the head, both applied by commit on this cycle's edge.
+  void stage_push(const T &data) { stagedPushes_.push_back(data); }
+  void stage_pop() { stagedPop_ = true; }
 
   void reset() {
     queue_.Reset();
     push_.reset();
     pop_ = reset_ = false;
+    stagedPop_ = false;
+    stagedPushes_.clear();
   }
 
 private:
+  using Packet = typename gfsim::flow::SimQueue<T>::Packet;
+  static Packet Wrap(const T &data) {
+    if constexpr (std::is_same_v<Packet, T>)
+      return data;
+    else
+      return std::make_shared<typename Packet::element_type>(data);
+  }
+
   gfsim::flow::SimQueue<T> queue_;
   bool downstreamPop_;
   std::shared_ptr<T> push_;
   bool pop_ = false;
   bool reset_ = false;
+  bool stagedPop_ = false;
+  std::vector<T> stagedPushes_;
 };
 
 // select: the first value when the condition is true.
