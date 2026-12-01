@@ -492,6 +492,17 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                  << "SAC module locals require fresh Names or rebound locals";
       auto values = expressionValues();
       AstNode rhs = statement.child("value");
+      // A module-reference Name aliases that reference directly: an
+      // instance handle is not a hardware expression.
+      if (rhs.kind() == "Name") {
+        auto aliased = moduleValues.find(rhs.string("id"));
+        if (aliased != moduleValues.end() &&
+            isa<ac::ModuleRefType>(aliased->second.getType())) {
+          for (AstNode leaf : targets)
+            moduleValues[leaf.string("id")] = aliased->second;
+          continue;
+        }
+      }
       SmallVector<Value> results;
       if (moduleCall(rhs)) {
         auto call = structuredModuleCall(rhs, values);
@@ -1063,11 +1074,24 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               return failure();
             SmallVector<Value> observed;
             for (AstNode item : items) {
-              auto value = lowerObservationValue(item, inside, decl.symbol,
-                                                 values, instances);
-              if (failed(value))
+              auto observedValue = [&]() -> FailureOr<Value> {
+                if (item.kind() == "Call") {
+                  auto invocation = methodCall(item, inside, values);
+                  if (failed(invocation))
+                    return failure();
+                  if (invocation->has_value()) {
+                    if (invocation->value().size() != 1)
+                      return error()
+                             << "an observed Method call requires one result";
+                    return invocation->value().front();
+                  }
+                }
+                return lowerObservationValue(item, inside, decl.symbol,
+                                             values, instances);
+              }();
+              if (failed(observedValue))
                 return failure();
-              observed.push_back(*value);
+              observed.push_back(*observedValue);
             }
             createOp(
                 inside, statement.location(b.getContext(), source.path),
