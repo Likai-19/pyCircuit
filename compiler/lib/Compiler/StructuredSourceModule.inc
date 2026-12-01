@@ -717,17 +717,22 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     AstNode declaration = decl.node.item("body", i);
     if (declaration.kind() != "FunctionDef")
       continue;
-    if (hasDecorator(declaration, "method"))
-      return error() << "SAC Method emission is outside the initial frontend "
-                        "slice";
-    if (!hasDecorator(declaration, "rule"))
+    const bool isMethod = hasDecorator(declaration, "method");
+    if (!isMethod && !hasDecorator(declaration, "rule"))
       return error() << "SAC lexical helpers are outside the initial frontend "
                         "slice";
-    auto found = rules.find(declaration.string("name"));
-    if (found == rules.end() || !found->second.lexical)
+    auto found = isMethod ? methods.find(declaration.string("name"))
+                          : rules.find(declaration.string("name"));
+    if (found == (isMethod ? methods.end() : rules.end())) {
+      if (isMethod)
+        return error() << "Method is absent from its prepared source binding";
       return error() << "nested Rule is absent from its prepared source binding";
+    }
+    if (!isMethod && !found->second.lexical)
+      return error()
+             << "nested Rule is absent from its prepared source binding";
     SourceCallableDecl &callable = found->second;
-    if (!callable.inputs.empty())
+    if (!isMethod && !callable.inputs.empty())
       return error() << "the initial SAC slice supports nested Rules without "
                         "explicit parameters";
 
@@ -747,16 +752,26 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     SmallVector<Type> captureTypes;
     for (const auto &capture : captures)
       captureTypes.push_back(capture.second.getType());
-    FunctionType ruleType =
-        FunctionType::get(b.getContext(), captureTypes, callable.results);
+    // A Rule's function_type maps its captures to its results; a Method's
+    // function_type maps only its explicit arguments to its results, with
+    // the captures following them as body block arguments.
+    SmallVector<Type> explicitTypes;
+    for (const Port &input : callable.inputs)
+      explicitTypes.push_back(input.type);
+    FunctionType callableType =
+        isMethod ? FunctionType::get(b.getContext(), explicitTypes,
+                                     callable.results)
+                 : FunctionType::get(b.getContext(), captureTypes,
+                                     callable.results);
     Operation *rule = createOp(
-        at, declaration.location(b.getContext(), source.path), "sac.rule",
+        at, declaration.location(b.getContext(), source.path),
+        isMethod ? "sac.method" : "sac.rule",
         llvm::map_to_vector(captures,
                             [](const auto &capture) { return capture.second; }),
         {},
         {at.getNamedAttr("sym_name",
                          at.getStringAttr(declaration.string("name"))),
-         at.getNamedAttr("function_type", TypeAttr::get(ruleType)),
+         at.getNamedAttr("function_type", TypeAttr::get(callableType)),
          at.getNamedAttr(
              "occurrence", sourceOccurrence(at, decl.symbol, declaration))},
         callable.syntax.guard ? 2 : 1);
@@ -766,6 +781,16 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       region.push_back(block);
       llvm::StringMap<Value> values;
       llvm::StringSet<> locals;
+      // A Method's explicit arguments lead its body block arguments,
+      // before the captures, mirroring the function_type mapping.
+      for (const Port &input : callable.inputs) {
+        Value argument = block->addArgument(
+            input.type, declaration.location(b.getContext(), source.path));
+        values[input.name] = argument;
+        remember(argument, input.sourceKind);
+        if (input.fixedBits)
+          fixedValues.insert(argument);
+      }
       for (auto [index, capture] : llvm::enumerate(captures)) {
         Value argument = block->addArgument(
             capture.second.getType(), capture.second.getLoc());
@@ -1101,11 +1126,13 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (callable.syntax.guard &&
         failed(emitRegion(rule->getRegion(1), /*guard=*/true)))
       return failure();
-    if (auto *binding = nestedRuleBinding(declaration.string("name"))) {
-      binding->registered = true;
-      // Module-level reads of this Rule are sac.result operations in the
-      // graph; the legacy result wires stay unused here.
-      binding->results.clear();
+    if (!isMethod) {
+      if (auto *binding = nestedRuleBinding(declaration.string("name"))) {
+        binding->registered = true;
+        // Module-level reads of this Rule are sac.result operations in the
+        // graph; the legacy result wires stay unused here.
+        binding->results.clear();
+      }
     }
   }
   createOp(at, decl.node.location(b.getContext(), source.path), "sac.yield",
