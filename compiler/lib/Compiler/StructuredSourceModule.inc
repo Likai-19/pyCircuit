@@ -1085,8 +1085,66 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           return std::optional<SmallVector<Value>>{};
         auto refType =
             dyn_cast<ac::ModuleRefType>(receiver->second.getType());
-        if (!refType)
-          return std::optional<SmallVector<Value>>{};
+        if (!refType) {
+          // A queue handle's fixed interfaces: push stages the payload,
+          // pop and peek yield it, status yields the three raw views.
+          auto queueType =
+              dyn_cast<ac::QueueType>(receiver->second.getType());
+          if (!queueType)
+            return std::optional<SmallVector<Value>>{};
+          Type payload = queueType.getPayload();
+          SmallVector<Type> argTypes, resultTypes;
+          if (methodName == "push") {
+            argTypes.push_back(payload);
+          } else if (methodName == "pop" || methodName == "peek") {
+            resultTypes.push_back(payload);
+          } else if (methodName == "status") {
+            Type ready = bits(1, call, decl.symbol);
+            resultTypes = {ready, ready, payload};
+          } else {
+            return error() << "unknown queue interface '" << methodName
+                           << "'";
+          }
+          size_t argCount = call.array("args").size();
+          if (argCount != argTypes.size())
+            return error() << "queue " << methodName
+                          << " argument count differs";
+          SmallVector<Value> actuals;
+          for (size_t index = 0; index < argCount; ++index) {
+            AstNode actualNode = call.item("args", index);
+            auto value = expression(actualNode, callAt, decl.symbol,
+                                    callValues, instances,
+                                    argTypes[index]);
+            if (failed(value))
+              return failure();
+            auto converted = exactType(*value, argTypes[index], actualNode,
+                                       callAt);
+            if (failed(converted))
+              return failure();
+            actuals.push_back(*converted);
+          }
+          SmallVector<Type> callInputs{receiver->second.getType()};
+          llvm::append_range(callInputs, argTypes);
+          FunctionType callType = FunctionType::get(b.getContext(),
+                                                    callInputs, resultTypes);
+          SmallVector<Value> operands{receiver->second};
+          llvm::append_range(operands, actuals);
+          Operation *invocation = createOp(
+              callAt, call.location(b.getContext(), source.path),
+              "sac.call", operands, resultTypes,
+              {callAt.getNamedAttr("interface",
+                                   callAt.getStringAttr(methodName)),
+               callAt.getNamedAttr("function_type",
+                                   TypeAttr::get(callType)),
+               callAt.getNamedAttr(
+                   "operandSegmentSizes",
+                   b.getDenseI32ArrayAttr(
+                       {1, static_cast<int32_t>(argCount)}))},
+              0);
+          return std::optional<SmallVector<Value>>(
+              llvm::map_to_vector(invocation->getResults(),
+                                  [](Value value) { return value; }));
+        }
         Operation *target = SymbolTable::lookupNearestSymbolFrom(
             rule->getParentOp(), refType.getModule());
         // A local module's sac.module is in this unit's symbol table; an
@@ -1299,6 +1357,23 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                          "sac.effect", {predicate->value}, {}, assertAttrs);
                 continue;
               }
+              if (armStatement.kind() == "Expr") {
+                AstNode armCall = armStatement.child("value");
+                if (armCall.kind() != "Call")
+                  return error() << "structured Rule if arms support "
+                                  "assignments, asserts and call effects";
+                auto invocation = methodCall(armCall, armAt, armValues);
+                if (failed(invocation))
+                  return failure();
+                if (invocation->has_value()) {
+                  if (!invocation->value().empty())
+                    return error() << "an if-arm effect call requires no "
+                                      "results";
+                  continue;
+                }
+                return error() << "structured Rule if arms support "
+                                "assignments, asserts and call effects";
+              }
               if (armStatement.kind() != "Assign" ||
                   armStatement.array("targets").size() != 1 ||
                   armStatement.item("targets", 0).kind() != "Name" ||
@@ -1394,10 +1469,31 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               return error() << "None Rule cannot return a value";
             continue;
           }
-          if (callable.results.size() != 1 ||
-              callable.resultContracts.size() != 1)
-            return error() << "the initial SAC Rule slice supports zero or one "
-                              "declared result";
+          if (callable.results.size() != callable.resultContracts.size())
+            return error() << "Rule result contracts differ in count";
+          // A multi-result Rule returns an ordered Tuple, evaluated one
+          // element per declared result.
+          if (callable.results.size() != 1) {
+            if (valueNode.kind() != "Tuple" ||
+                valueNode.array("elts").size() != callable.results.size())
+              return error() << "a multi-result Rule returns an ordered Tuple "
+                                "matching its declared results";
+            for (size_t index = 0; index < callable.results.size(); ++index) {
+              AstNode elementNode = valueNode.item("elts", index);
+              auto value = lowerBoundExpression(
+                  elementNode,
+                  BindingBoundary{callable.resultContracts[index], true},
+                  inside, decl.symbol, values, instances);
+              if (failed(value))
+                return failure();
+              auto exact = exactType(*value, callable.results[index],
+                                     elementNode, inside);
+              if (failed(exact))
+                return failure();
+              yielded.push_back(*exact);
+            }
+            continue;
+          }
           auto value = [&]() -> FailureOr<Value> {
             if (valueNode.kind() == "Call") {
               auto invocation = methodCall(valueNode, inside, values);
