@@ -11,6 +11,7 @@
 #include "mlir/Pass/PassInstrumentation.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/IR/AttrTypeSubElements.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/ADT/STLExtras.h"
@@ -419,6 +420,21 @@ FailureOr<SourceUnitArtifacts> compileStructuredPythonSourceUnit(
   lowering.addPass(detail::createLowerPythonSourcePass(sourceOwner, headers));
   if (failed(lowering.run(*body)))
     return failure();
+  // The binding pass snapshots the trusted memory Modules beside the source to
+  // resolve their signatures. A structured unit lowers every allocation to one
+  // sac.memory and publishes none of those; snapshots of imported declarations
+  // stay for the linker.
+  for (StringRef kind : {"sync_mem", "sync_mem_dp", "byte_mem"}) {
+    auto builtin = headers.lookupBuiltin(kind);
+    if (!builtin.symbol)
+      continue;
+    Operation *snapshot = SymbolTable::lookupSymbolIn(*body, builtin.symbol);
+    if (!snapshot)
+      continue;
+    if (auto role = snapshot->getAttrOfType<StringAttr>("ac.declaration_role");
+        role && role.getValue() == "import_snapshot")
+      snapshot->erase();
+  }
   (*body)->setAttr("sac.compact", UnitAttr::get(body->getContext()));
   stripStructuredProvenance(*body);
   if (failed(verify(*body)) ||

@@ -112,14 +112,43 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                    << type << ", got " << value.getType();
   };
 
+  // `name = ac.table[N, T](init=expr)` is the call form of a persistent Table
+  // declaration: one ordinary Name target and a call of the table intrinsic.
+  auto tableAllocation = [&](const AstNode &statement) -> bool {
+    if (statement.kind() != "Assign" ||
+        statement.array("targets").size() != 1 ||
+        statement.item("targets", 0).kind() != "Name")
+      return false;
+    AstNode rhs = statement.child("value");
+    return rhs && rhs.kind() == "Call" &&
+           rhs.child("func").kind() == "Subscript" &&
+           intrinsic(rhs.child("func").child("value"), "table");
+  };
+
   // State declarations are graph children.  Rule bodies capture their handles,
   // not clock/reset pins or a compiler-generated DFF/DFFE instance.
   for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
     AstNode statement = decl.node.item("body", i);
-    if (statement.kind() != "AnnAssign")
+    AstNode target, initializer, annotation;
+    bool table = false;
+    if (statement.kind() == "AnnAssign") {
+      target = statement.child("target");
+      initializer = statement.child("value");
+      annotation = statement.child("annotation");
+    } else if (tableAllocation(statement)) {
+      // The call form declares Table state under the contract of its type
+      // subscript; init is the complete initializer.
+      AstNode call = statement.child("value");
+      if (!call.array("args").empty() || call.array("keywords").size() != 1 ||
+          call.item("keywords", 0).string("arg") != "init")
+        return error() << "table allocation requires exactly init";
+      target = statement.item("targets", 0);
+      annotation = call.child("func");
+      initializer = call.item("keywords", 0).child("value");
+      table = true;
+    } else {
       continue;
-    AstNode target = statement.child("target");
-    AstNode initializer = statement.child("value");
+    }
     if (target.kind() != "Name" || !initializer)
       return error() << "SAC persistent state requires an annotated Name and "
                         "a complete initializer";
@@ -128,12 +157,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         boundHardwareIdentity(name) || name == "pyc_clk" ||
         name == "pyc_rst")
       return error() << "persistent owner name is duplicated or protected";
-    auto type = portType(statement.child("annotation"), decl.symbol);
+    auto type = portType(annotation, decl.symbol);
     if (failed(type))
       return failure();
-    Port contract{name.str(), *type, statement.child("annotation"),
-                  annotationKind(statement.child("annotation")),
-                  fixedAnnotation(statement.child("annotation"))};
+    Port contract{name.str(), *type, annotation, annotationKind(annotation),
+                  fixedAnnotation(annotation)};
     auto initial = stateInitializer(contract, initializer, statement, at,
                                     decl.symbol, moduleValues, instances,
                                     /*allowCapturedConstants=*/true);
@@ -145,28 +173,47 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     // SAC can retain the literal itself as the state initializer.  Besides
     // avoiding a redundant graph wire, this keeps reset initialization in its
     // simplest source-level form.  Fold only a proven zero-offset, type-exact
-    // identity; all other initializer expressions retain their existing shape.
-    if (auto extract = dyn_cast_or_null<ac::BitsExtractOp>(
-            stateInitial.getDefiningOp())) {
-      Value source = extract.getInput();
-      if (source.getType() == stateInitial.getType() &&
-          isa_and_nonnull<ac::BitsConstantOp>(source.getDefiningOp())) {
-        ac::HardwareAnalysis analysis(*body);
-        if (analysis.isStaticEvaluable(extract.getLow(), {})) {
-          auto low = analysis.evaluateStatic(extract.getLow(), {}, extract);
-          if (failed(low))
-            return failure();
-          auto integer = dyn_cast<ac::MathIntAttr>(*low);
-          if (integer &&
-              llvm::APSInt(integer.getCanonicalValue()).isZero()) {
-            stateInitial = source;
-            fixedValues.insert(source);
-            if (extract->use_empty())
-              extract->erase();
-          }
-        }
+    // identity, at the root and inside the closed aggregate builders; all
+    // other initializer expressions retain their existing shape.
+    ac::HardwareAnalysis analysis(*body);
+    auto foldLiteralIdentity = [&](auto &&self, Value value) -> FailureOr<Value> {
+      Operation *op = value.getDefiningOp();
+      if (!op)
+        return value;
+      if (auto extract = dyn_cast<ac::BitsExtractOp>(op)) {
+        Value source = extract.getInput();
+        if (source.getType() != value.getType() ||
+            !isa_and_nonnull<ac::BitsConstantOp>(source.getDefiningOp()) ||
+            !analysis.isStaticEvaluable(extract.getLow(), {}))
+          return value;
+        auto low = analysis.evaluateStatic(extract.getLow(), {}, extract);
+        if (failed(low))
+          return failure();
+        auto integer = dyn_cast<ac::MathIntAttr>(*low);
+        if (!integer ||
+            !llvm::APSInt(integer.getCanonicalValue()).isZero())
+          return value;
+        fixedValues.insert(source);
+        if (extract->use_empty())
+          extract->erase();
+        return source;
       }
-    }
+      if (!isa<ac::StructCreateOp, ac::TableCreateOp, ac::TableSplatOp>(op))
+        return value;
+      for (unsigned index = 0; index < op->getNumOperands(); ++index) {
+        Value operand = op->getOperand(index);
+        auto folded = self(self, operand);
+        if (failed(folded))
+          return failure();
+        if (*folded != operand)
+          op->setOperand(index, *folded);
+      }
+      return value;
+    };
+    auto folded = foldLiteralIdentity(foldLiteralIdentity, stateInitial);
+    if (failed(folded))
+      return failure();
+    stateInitial = *folded;
     // A helper call or another expression may carry a different Bits
     // provenance than the declared state type.
     auto exactInitial = exactType(stateInitial, *type, initializer, at);
@@ -176,7 +223,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         at, statement.location(b.getContext(), source.path), "sac.state",
         {*exactInitial}, {ac::StateType::get(b.getContext(), *type)},
         {at.getNamedAttr("sym_name", at.getStringAttr(name)),
-         at.getNamedAttr("source_kind", at.getStringAttr("nominal"))});
+         at.getNamedAttr("source_kind",
+                         at.getStringAttr(table ? "table" : "nominal"))});
     states[name] = {name.str(), *type, *exactInitial, state, statement};
     stateHandles[name] = state->getResult(0);
   }
@@ -487,6 +535,31 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         ->getResult(0);
   };
 
+  // A storage memory allocation declares one sac.memory resource:
+  // ac.sync_mem[T](depth=), likewise sync_mem_dp and byte_mem. The binding
+  // plan that the declaration pass validated carries the depth and payload.
+  // The handle is immutable; Rules and methods access the memory through it.
+  auto structuredMemory = [&](const AstNode &call, StringRef name)
+      -> FailureOr<Value> {
+    auto occurrence = sourceOccurrence(b, decl.symbol, call);
+    auto plan = llvm::find_if(
+        memoryPlans, [&](const MemoryCallPlan &candidate) {
+          return candidate.occurrence == occurrence;
+        });
+    if (plan == memoryPlans.end())
+      return error() << "memory allocation has no validated binding plan";
+    Type payload = cast<TypeAttr>(plan->typeArguments.front()).getValue();
+    return createOp(
+               at, call.location(b.getContext(), source.path), "sac.memory", {},
+               {ac::PrimitiveType::get(b.getContext(), payload)},
+               {at.getNamedAttr("sym_name", at.getStringAttr(name)),
+                at.getNamedAttr("element", TypeAttr::get(payload)),
+                at.getNamedAttr("kind", at.getStringAttr(memoryKind(call))),
+                at.getNamedAttr("depth",
+                                at.getI64IntegerAttr(plan->depth))})
+        ->getResult(0);
+  };
+
   // The source reads a Rule name as that Rule's value for this cycle. Each
   // declared Rule result is one sac.result in the module graph.
   auto ruleResults = [&](const AstNode &element) -> bool {
@@ -572,7 +645,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
     AstNode statement = decl.node.item("body", i);
     if (docstring(statement) || statement.kind() == "Pass" ||
-        statement.kind() == "FunctionDef" || statement.kind() == "AnnAssign")
+        statement.kind() == "FunctionDef" || statement.kind() == "AnnAssign" ||
+        tableAllocation(statement))
       continue;
     if (moduleReturned)
       return error() << "SAC module return must be the final statement";
@@ -629,6 +703,17 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (failed(queue))
           return failure();
         moduleValues[target.string("id")] = *queue;
+        continue;
+      }
+      // A storage memory allocation likewise declares one module resource:
+      // ac.sync_mem[T](depth=), sync_mem_dp and byte_mem.
+      if (target.kind() == "Name" && !memoryKind(rhs).empty()) {
+        if (targets.size() != 1)
+          return error() << "a memory allocation binds one Name";
+        auto memory = structuredMemory(rhs, target.string("id"));
+        if (failed(memory))
+          return failure();
+        moduleValues[target.string("id")] = *memory;
         continue;
       }
       SmallVector<Value> results;
