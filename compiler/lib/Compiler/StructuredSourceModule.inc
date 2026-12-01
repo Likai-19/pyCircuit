@@ -1302,6 +1302,69 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
 
       SmallVector<Value> yielded;
       bool returned = false;
+      // A projected assignment of an ordered body: state.field = v,
+      // state.rows[i] = v or local.field = v. Through a state it is one
+      // sac.store carrying the field path and the indices; through a local
+      // it is the functional update of that local, which rebinds it.
+      auto lowerProjection =
+          [&](const AstNode &target, const AstNode &rhs, OpBuilder &at,
+              llvm::StringMap<Value> &values,
+              const AstNode &statement) -> LogicalResult {
+        StringRef name = assignmentRoot(target);
+        if (!states.contains(name) && !values.contains(name))
+          return error() << "a projected assignment requires a bound Name";
+        Type rootType = states.contains(name) ? states.lookup(name).type
+                                              : values.lookup(name).getType();
+        auto access = resolveAccessPath(target, rootType, decl.symbol);
+        if (failed(access))
+          return failure();
+        const auto &selected = access->steps.back();
+        // A Method call on the right binds like a Name assignment's.
+        auto replacement = [&]() -> FailureOr<Value> {
+          if (rhs.kind() == "Call") {
+            auto invocation = methodCall(rhs, at, values);
+            if (failed(invocation))
+              return failure();
+            if (invocation->has_value()) {
+              if (invocation->value().size() != 1)
+                return error() << "a projected assignment requires one result";
+              return invocation->value().front();
+            }
+          }
+          return expression(rhs, at, decl.symbol, values, instances,
+                            selected.type);
+        }();
+        if (failed(replacement))
+          return failure();
+        auto converted = exactType(*replacement, selected.type, rhs, at);
+        if (failed(converted))
+          return failure();
+        if (!states.contains(name))
+          return updateAssignment(*access, *converted, statement, at,
+                                  decl.symbol, values);
+        SmallVector<Attribute> fields;
+        SmallVector<Value> operands{values.lookup(name), *converted};
+        for (auto &step : access->steps) {
+          if (step.field) {
+            // sac.store applies the field path before the Table indices.
+            if (operands.size() > 2)
+              return error() << "a projected state store cannot follow a "
+                             "Table index with a field";
+            fields.push_back(step.field.getAs<StringAttr>("name"));
+            continue;
+          }
+          if (failed(bindAccessIndex(*access, step, at, decl.symbol, values,
+                                     instances)))
+            return failure();
+          operands.push_back(step.index);
+        }
+        SmallVector<NamedAttribute> attrs;
+        if (!fields.empty())
+          attrs.push_back(at.getNamedAttr("fields", at.getArrayAttr(fields)));
+        createOp(at, statement.location(b.getContext(), source.path),
+                 "sac.store", operands, {}, attrs);
+        return success();
+      };
 std::function<LogicalResult(const AstNode &, OpBuilder &,
                             llvm::StringMap<Value> &,
                             llvm::StringSet<> &)>
@@ -1328,8 +1391,11 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
       AstNode armStatement = ifStatement.item(field, j);
       if (armStatement.kind() == "Pass" || docstring(armStatement))
         continue;
-      if (armStatement.kind() == "If")
-        return emitRuleIf(armStatement, armAt, armValues, ifLocals);
+      if (armStatement.kind() == "If") {
+        if (failed(emitRuleIf(armStatement, armAt, armValues, ifLocals)))
+          return failure();
+        continue;
+      }
       if (armStatement.kind() == "Assert") {
         auto condition = expression(armStatement.child("test"), armAt,
                                     decl.symbol, armValues, instances);
@@ -1411,11 +1477,17 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
       }
       if (armStatement.kind() != "Assign" ||
           armStatement.array("targets").size() != 1 ||
-          armStatement.item("targets", 0).kind() != "Name" ||
           !armStatement.child("value"))
-        return error() << "structured Rule if arms support ordinary Name "
-                        "assignments only";
-      StringRef armName = armStatement.item("targets", 0).string("id");
+        return error() << "structured Rule if arms support assignments, "
+                          "asserts and call effects";
+      AstNode armTarget = armStatement.item("targets", 0);
+      if (armTarget.kind() != "Name") {
+        if (failed(lowerProjection(armTarget, armStatement.child("value"),
+                                   armAt, armValues, armStatement)))
+          return failure();
+        continue;
+      }
+      StringRef armName = armTarget.string("id");
       AstNode armRhs = armStatement.child("value");
       if (states.contains(armName)) {
         auto converted = lowerBoundExpression(
@@ -1483,6 +1555,23 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
     resultTypes.push_back(yesValues.lookup(name).getType());
     ifLocals.insert(name);
   }
+  // The arms of a merged local share one provenance: when one is already
+  // authoritative fixed bits, the other passes the same boundary, so the
+  // join is authoritative too and a later boundary accepts it.
+  for (auto [index, name] : llvm::enumerate(merged)) {
+    Value &yes = trueValues[index], &no = falseValues[index];
+    bool yesFixed = fixedValues.contains(yes);
+    if (yesFixed == fixedValues.contains(no))
+      continue;
+    OpBuilder armAt = OpBuilder::atBlockEnd(
+        &branch->getRegion(yesFixed ? 1 : 0).front());
+    Value &arm = yesFixed ? no : yes;
+    auto fixed = unsignedBoundary(arm, arm.getType(), ifStatement, armAt,
+                                  decl.symbol);
+    if (failed(fixed))
+      return failure();
+    arm = *fixed;
+  }
   {
     OpBuilder thenAt =
         OpBuilder::atBlockEnd(&branch->getRegion(0).front());
@@ -1498,8 +1587,16 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
   complete.addRegion()->takeBody(branch->getRegion(1));
   Operation *done = ifAt.create(complete);
   branch->erase();
-  for (auto [index, name] : llvm::enumerate(merged))
-    ifValues[name] = done->getResult(index);
+  for (auto [index, name] : llvm::enumerate(merged)) {
+    Value joined = done->getResult(index);
+    Value yes = trueValues[index], no = falseValues[index];
+    auto kind = valueInfo(yes).sourceKind;
+    if (fixedValues.contains(yes) && fixedValues.contains(no))
+      fixedValues.insert(joined);
+    else if (kind && valueInfo(no).sourceKind == kind)
+      remember(joined, kind);
+    ifValues[name] = joined;
+  }
   return success();
 };
       for (size_t statementIndex = 0;
@@ -1682,6 +1779,12 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
             values[leaf.string("id")] = invocation->value()[element];
             locals.insert(leaf.string("id"));
           }
+          continue;
+        }
+        if ((target.kind() == "Attribute" || target.kind() == "Subscript") &&
+            rhs) {
+          if (failed(lowerProjection(target, rhs, inside, values, statement)))
+            return failure();
           continue;
         }
         if (target.kind() != "Name" || !rhs)
