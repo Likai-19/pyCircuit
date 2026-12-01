@@ -89,22 +89,26 @@ public:
     static const T empty{};
     return queue_.Empty() ? empty : queue_.Peek();
   }
+  // Input ready is a free slot after this edge, counting the transfers that
+  // land on it: the pushes Rules and methods staged, and under downstream_pop
+  // the pops that free a slot. local_occupancy credits no pop.
   pyc_bit ready(pyc_bit outReady) const {
-    return pyc_bool(!queue_.Full() ||
-                    (downstreamPop_ && !queue_.Empty() && outReady.toBool()));
+    return pyc_bool(room(outReady.toBool()));
   }
 
+  // prepare latches the bound sides of this Work() round. Whether the input
+  // lands waits for commit, when every staged transfer of the step is known.
   void prepare(pyc_bit reset, pyc_bit inValid, const T &data, pyc_bit outReady) {
     reset_ = reset.toBool();
-    pop_ = !reset_ && !queue_.Empty() && outReady.toBool();
-    if (!reset_ && inValid.toBool() && ready(outReady).toBool()) {
-      if (push_)
-        *push_ = data;
-      else
-        push_ = std::make_shared<T>(data);
-    } else {
-      push_.reset();
-    }
+    outReady_ = !reset_ && outReady.toBool();
+    pop_ = outReady_ && !queue_.Empty();
+    inValid_ = !reset_ && inValid.toBool();
+    if (!inValid_)
+      return;
+    if (push_)
+      *push_ = data;
+    else
+      push_ = std::make_shared<T>(data);
   }
 
   void commit() {
@@ -112,19 +116,21 @@ public:
       reset();
       return;
     }
-    // A full downstream-credit FIFO can replace its head at this edge.
+    // Every pop lands before every push: a full FIFO replaces its head at
+    // this edge whichever side takes it, and the bound input only lands
+    // when a slot is left for it.
+    const bool push = inValid_ && room(outReady_);
     if (pop_)
       queue_.Pop();
-    if (push_)
-      queue_.Write(std::move(push_));
-    // Rule- and method-staged transfers land on the same edge, after the
-    // bound input side.
     while (stagedPops_ > 0 && !queue_.Empty())
       queue_.Pop(), --stagedPops_;
+    if (push)
+      queue_.Write(Wrap(*push_));
     for (const T &staged : stagedPushes_)
       queue_.Write(Wrap(staged));
     queue_.Work();
     pop_ = false;
+    inValid_ = false;
     stagedPops_ = 0;
     stagedPushes_.clear();
   }
@@ -132,11 +138,11 @@ public:
   // One staged transfer from an ordered body: push queues the payload and
   // pop removes the head, both applied by commit on this cycle's edge.
   // A failed transaction discards its journal through tx_abort.
-  bool tx_pop_ok() const { return queue_.Size() > stagedPops_; }
-  bool tx_push_ok() const {
-    return queue_.Size() + queue_.SizeW() + stagedPushes_.size() <
-           (uint32_t)queue_.MaxSize();
+  // The bound output side and the staged transfers share one pop port.
+  bool tx_pop_ok() const {
+    return queue_.Size() > stagedPops_ + (pop_ ? 1u : 0u);
   }
+  bool tx_push_ok() const { return room(outReady_); }
   void stage_push(const T &data) { stagedPushes_.push_back(data); }
   void stage_pop() { ++stagedPops_; }
   void tx_abort() {
@@ -148,11 +154,24 @@ public:
     queue_.Reset();
     push_.reset();
     pop_ = reset_ = false;
+    inValid_ = outReady_ = false;
     stagedPops_ = 0;
     stagedPushes_.clear();
   }
 
 private:
+  // True when one more element fits after this edge. The staged pushes take
+  // their slots first; only a downstream_pop FIFO spends a pop that lands on
+  // this edge, from the bound output side or from a staged transfer.
+  bool room(bool outReady) const {
+    uint32_t pops = downstreamPop_
+                        ? stagedPops_ + (outReady && !queue_.Empty() ? 1u : 0u)
+                        : 0u;
+    if (pops > queue_.Size())
+      pops = queue_.Size();
+    return queue_.Size() + queue_.SizeW() - pops + stagedPushes_.size() <
+           (uint32_t)queue_.MaxSize();
+  }
   using Packet = typename gfsim::flow::SimQueue<T>::Packet;
   static Packet Wrap(const T &data) {
     if constexpr (std::is_same_v<Packet, T>)
@@ -166,6 +185,8 @@ private:
   std::shared_ptr<T> push_;
   bool pop_ = false;
   bool reset_ = false;
+  bool inValid_ = false;
+  bool outReady_ = false;
   uint32_t stagedPops_ = 0;
   std::vector<T> stagedPushes_;
 };
