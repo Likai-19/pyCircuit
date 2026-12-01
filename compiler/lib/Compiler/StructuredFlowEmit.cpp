@@ -1733,6 +1733,8 @@ LogicalResult StructuredEmitter::emitRule(DefinitionFacts &definition,
   for (const std::string &cell : rule.transactionCells)
     out << "    " << cell << ".cand = " << cell << ".q;\n    " << cell
         << ".open = false;\n";
+  // The Rule scopes its own queue transfers, own and through children.
+  out << "    pyc_queue_tx_begin();\n";
   out << "    const bool pyc_fired = [&]() -> bool {\n";
   {
     std::string text;
@@ -1744,9 +1746,10 @@ LogicalResult StructuredEmitter::emitRule(DefinitionFacts &definition,
     out << text;
   }
   out << "    return true;\n    }();\n";
-  // A failed transaction discards its staged queue transfers, own and
-  // through children, like the cell candidates above.
-  out << "    if (!pyc_fired) pyc_queue_tx_abort();\n";
+  // A failed transaction restores the journal it found, like the cell
+  // candidates above; a fired one keeps its transfers.
+  out << "    if (!pyc_fired) pyc_queue_tx_abort();\n"
+         "    else pyc_queue_tx_end();\n";
   for (const std::string &cell : rule.transactionCells)
     out << "    if (pyc_fired && " << cell << ".open) {\n      " << cell
         << ".pending = " << cell << ".cand;\n      " << cell
@@ -1850,12 +1853,14 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
   for (ChildFacts &child : definition.children)
     out << "    " << child.member << "->pyc_clear_candidates();\n";
   out << "  }\n";
-  out << "  void pyc_queue_tx_abort() {\n";
-  for (QueueFacts &queue : definition.queues)
-    out << "    " << queue.member << ".tx_abort();\n";
-  for (ChildFacts &child : definition.children)
-    out << "    " << child.member << "->pyc_queue_tx_abort();\n";
-  out << "  }\n";
+  for (StringRef phase : {"begin", "end", "abort"}) {
+    out << "  void pyc_queue_tx_" << phase << "() {\n";
+    for (QueueFacts &queue : definition.queues)
+      out << "    " << queue.member << ".tx_" << phase << "();\n";
+    for (ChildFacts &child : definition.children)
+      out << "    " << child.member << "->pyc_queue_tx_" << phase << "();\n";
+    out << "  }\n";
+  }
   if (program.fixedPoint) {
     out << "  void pyc_propagate_reset() {\n";
     for (ChildFacts &child : definition.children)

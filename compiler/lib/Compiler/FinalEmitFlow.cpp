@@ -137,7 +137,9 @@ public:
 
   // One staged transfer from an ordered body: push queues the payload and
   // pop removes the head, both applied by commit on this cycle's edge.
-  // A failed transaction discards its journal through tx_abort.
+  // A transaction scopes the transfers it stages: begin records the journal
+  // it found, end keeps its own, abort restores the recorded one. Transfers
+  // that other Rules or the parent staged stay. Transactions nest.
   // The bound output side and the staged transfers share one pop port.
   bool tx_pop_ok() const {
     return queue_.Size() > stagedPops_ + (pop_ ? 1u : 0u);
@@ -145,9 +147,21 @@ public:
   bool tx_push_ok() const { return room(outReady_); }
   void stage_push(const T &data) { stagedPushes_.push_back(data); }
   void stage_pop() { ++stagedPops_; }
+  void tx_begin() { marks_.emplace_back(stagedPops_, stagedPushes_.size()); }
+  void tx_end() {
+    if (!marks_.empty())
+      marks_.pop_back();
+  }
   void tx_abort() {
-    stagedPops_ = 0;
-    stagedPushes_.clear();
+    if (marks_.empty()) {
+      stagedPops_ = 0;
+      stagedPushes_.clear();
+      return;
+    }
+    auto [pops, pushes] = marks_.back();
+    marks_.pop_back();
+    stagedPops_ = pops;
+    stagedPushes_.resize(pushes);
   }
 
   void reset() {
@@ -157,6 +171,7 @@ public:
     inValid_ = outReady_ = false;
     stagedPops_ = 0;
     stagedPushes_.clear();
+    marks_.clear();
   }
 
 private:
@@ -189,6 +204,7 @@ private:
   bool outReady_ = false;
   uint32_t stagedPops_ = 0;
   std::vector<T> stagedPushes_;
+  std::vector<std::pair<uint32_t, std::size_t>> marks_;
 };
 
 // select: the first value when the condition is true.
