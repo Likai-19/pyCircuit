@@ -1217,6 +1217,168 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
 
       SmallVector<Value> yielded;
       bool returned = false;
+std::function<LogicalResult(const AstNode &, OpBuilder &,
+                            llvm::StringMap<Value> &,
+                            llvm::StringSet<> &)>
+    emitRuleIf = [&](const AstNode &ifStatement, OpBuilder &ifAt,
+                     llvm::StringMap<Value> &ifValues,
+                     llvm::StringSet<> &ifLocals) -> LogicalResult {
+  auto guardValue = expression(ifStatement.child("test"), ifAt, decl.symbol,
+                               ifValues, instances);
+  if (failed(guardValue))
+    return failure();
+  auto guard = predicateView(*guardValue, ifStatement.child("test"),
+                             decl.symbol);
+  if (failed(guard))
+    return failure();
+  Location ifLoc = ifStatement.location(b.getContext(), source.path);
+  Operation *branch =
+      createOp(ifAt, ifLoc, "sac.if", {guard->value}, {}, {}, 2);
+  branch->getRegion(0).push_back(new Block());
+  branch->getRegion(1).push_back(new Block());
+  auto lowerArm = [&](Region &region, StringRef field,
+                      llvm::StringMap<Value> &armValues) -> LogicalResult {
+    OpBuilder armAt = OpBuilder::atBlockEnd(&region.front());
+    for (size_t j = 0; j < ifStatement.array(field).size(); ++j) {
+      AstNode armStatement = ifStatement.item(field, j);
+      if (armStatement.kind() == "Pass" || docstring(armStatement))
+        continue;
+      if (armStatement.kind() == "If")
+        return emitRuleIf(armStatement, armAt, armValues, ifLocals);
+      if (armStatement.kind() == "Assert") {
+        auto condition = expression(armStatement.child("test"), armAt,
+                                    decl.symbol, armValues, instances);
+        if (failed(condition))
+          return failure();
+        auto predicate = predicateView(*condition,
+                                       armStatement.child("test"),
+                                       decl.symbol);
+        if (failed(predicate))
+          return failure();
+        auto message = sourceAssertMessage(armStatement);
+        if (failed(message))
+          return failure();
+        SmallVector<NamedAttribute> assertAttrs{
+            armAt.getNamedAttr("kind", armAt.getStringAttr("assert")),
+            armAt.getNamedAttr(
+                "site", sourceOccurrence(armAt, decl.symbol, armStatement)
+                            .getAs<DictionaryAttr>("site")),
+            armAt.getNamedAttr(
+                "location", sourceSpan(armAt, source.path, armStatement))};
+        if (*message)
+          assertAttrs.push_back(armAt.getNamedAttr("message", *message));
+        createOp(armAt, armStatement.location(b.getContext(), source.path),
+                 "sac.effect", {predicate->value}, {}, assertAttrs);
+        continue;
+      }
+      if (armStatement.kind() == "Expr") {
+        AstNode armCall = armStatement.child("value");
+        if (armCall.kind() != "Call")
+          return error() << "structured Rule if arms support assignments, "
+                          "asserts and call effects";
+        auto invocation = methodCall(armCall, armAt, armValues);
+        if (failed(invocation))
+          return failure();
+        if (invocation->has_value()) {
+          // A call statement discards its results; its effects remain.
+          continue;
+        }
+        return error() << "structured Rule if arms support assignments, "
+                        "asserts and call effects";
+      }
+      if (armStatement.kind() != "Assign" ||
+          armStatement.array("targets").size() != 1 ||
+          armStatement.item("targets", 0).kind() != "Name" ||
+          !armStatement.child("value"))
+        return error() << "structured Rule if arms support ordinary Name "
+                        "assignments only";
+      StringRef armName = armStatement.item("targets", 0).string("id");
+      AstNode armRhs = armStatement.child("value");
+      if (states.contains(armName)) {
+        auto converted = lowerBoundExpression(
+            armRhs, ownerBoundary(states.lookup(armName)), armAt, decl.symbol,
+            armValues, instances);
+        if (failed(converted))
+          return failure();
+        auto exact = exactType(
+            *converted,
+            ownerBoundary(states.lookup(armName)).contract().type, armRhs,
+            armAt);
+        if (failed(exact))
+          return failure();
+        createOp(armAt, armStatement.location(b.getContext(), source.path),
+                 "sac.store", {armValues.lookup(armName), *exact}, {}, {});
+        continue;
+      }
+      auto armValue = [&]() -> FailureOr<Value> {
+        if (armRhs.kind() == "Call") {
+          auto invocation = methodCall(armRhs, armAt, armValues);
+          if (failed(invocation))
+            return failure();
+          if (invocation->has_value()) {
+            if (invocation->value().size() != 1)
+              return error() << "an if-arm assignment requires one result";
+            return invocation->value().front();
+          }
+        }
+        return expression(armRhs, armAt, decl.symbol, armValues, instances);
+      }();
+      if (failed(armValue))
+        return failure();
+      armValues[armName] = *armValue;
+    }
+    return success();
+  };
+  llvm::StringMap<Value> yesValues(ifValues);
+  llvm::StringMap<Value> noValues(ifValues);
+  if (failed(lowerArm(branch->getRegion(0), "body", yesValues)))
+    return failure();
+  if (failed(lowerArm(branch->getRegion(1), "orelse", noValues)))
+    return failure();
+  SmallVector<StringRef> merged;
+  for (const auto &entry : yesValues) {
+    StringRef name = entry.first();
+    Value incoming = ifValues.lookup(name);
+    auto opposite = noValues.find(name);
+    if (opposite == noValues.end())
+      continue;
+    if (entry.second == incoming && opposite->second == incoming)
+      continue;
+    if (entry.second == opposite->second)
+      continue;
+    if (entry.second.getType() != opposite->second.getType())
+      return error() << "structured Rule branch local '" << name
+                     << "' changes its hardware type";
+    merged.push_back(name);
+  }
+  llvm::sort(merged);
+  SmallVector<Value> trueValues, falseValues;
+  SmallVector<Type> resultTypes;
+  for (StringRef name : merged) {
+    trueValues.push_back(yesValues.lookup(name));
+    falseValues.push_back(noValues.lookup(name));
+    resultTypes.push_back(yesValues.lookup(name).getType());
+    ifLocals.insert(name);
+  }
+  {
+    OpBuilder thenAt =
+        OpBuilder::atBlockEnd(&branch->getRegion(0).front());
+    OpBuilder elseAt =
+        OpBuilder::atBlockEnd(&branch->getRegion(1).front());
+    createOp(thenAt, ifLoc, "sac.yield", trueValues, {}, {});
+    createOp(elseAt, ifLoc, "sac.yield", falseValues, {}, {});
+  }
+  OperationState complete(ifLoc, "sac.if");
+  complete.addOperands(guard->value);
+  complete.addTypes(resultTypes);
+  complete.addRegion()->takeBody(branch->getRegion(0));
+  complete.addRegion()->takeBody(branch->getRegion(1));
+  Operation *done = ifAt.create(complete);
+  branch->erase();
+  for (auto [index, name] : llvm::enumerate(merged))
+    ifValues[name] = done->getResult(index);
+  return success();
+};
       for (size_t statementIndex = 0;
            statementIndex < declaration.array("body").size();
            ++statementIndex) {
@@ -1296,9 +1458,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             if (failed(invocation))
               return failure();
             if (invocation->has_value()) {
-              if (!invocation->value().empty())
-                return error() << "a Method effect statement requires no "
-                                  "results";
+              // A call statement discards its results; its effects remain.
               continue;
             }
           }
@@ -1306,157 +1466,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                             "statements only for log/report";
         }
         if (statement.kind() == "If") {
-          auto guardValue = expression(statement.child("test"), inside,
-                                       decl.symbol, values, instances);
-          if (failed(guardValue))
+          if (failed(emitRuleIf(statement, inside, values, locals)))
             return failure();
-          auto guard = predicateView(*guardValue, statement.child("test"),
-                                     decl.symbol);
-          if (failed(guard))
-            return failure();
-          Location ifLoc = statement.location(b.getContext(), source.path);
-          Operation *branch = createOp(inside, ifLoc, "sac.if",
-                                       {guard->value}, {}, {}, 2);
-          branch->getRegion(0).push_back(new Block());
-          branch->getRegion(1).push_back(new Block());
-          auto lowerArm = [&](Region &region, StringRef field,
-                             llvm::StringMap<Value> &armValues) -> LogicalResult {
-            OpBuilder armAt = OpBuilder::atBlockEnd(&region.front());
-            for (size_t j = 0; j < statement.array(field).size(); ++j) {
-              AstNode armStatement = statement.item(field, j);
-              if (armStatement.kind() == "Pass" || docstring(armStatement))
-                continue;
-              if (armStatement.kind() == "Assert") {
-                auto condition =
-                    expression(armStatement.child("test"), armAt, decl.symbol,
-                               armValues, instances);
-                if (failed(condition))
-                  return failure();
-                auto predicate = predicateView(
-                    *condition, armStatement.child("test"), decl.symbol);
-                if (failed(predicate))
-                  return failure();
-                auto message = sourceAssertMessage(armStatement);
-                if (failed(message))
-                  return failure();
-                SmallVector<NamedAttribute> assertAttrs{
-                    armAt.getNamedAttr("kind",
-                                       armAt.getStringAttr("assert")),
-                    armAt.getNamedAttr(
-                        "site",
-                        sourceOccurrence(armAt, decl.symbol, armStatement)
-                            .getAs<DictionaryAttr>("site")),
-                    armAt.getNamedAttr(
-                        "location",
-                        sourceSpan(armAt, source.path, armStatement))};
-                if (*message)
-                  assertAttrs.push_back(
-                      armAt.getNamedAttr("message", *message));
-                createOp(armAt,
-                         armStatement.location(b.getContext(), source.path),
-                         "sac.effect", {predicate->value}, {}, assertAttrs);
-                continue;
-              }
-              if (armStatement.kind() == "Expr") {
-                AstNode armCall = armStatement.child("value");
-                if (armCall.kind() != "Call")
-                  return error() << "structured Rule if arms support "
-                                  "assignments, asserts and call effects";
-                auto invocation = methodCall(armCall, armAt, armValues);
-                if (failed(invocation))
-                  return failure();
-                if (invocation->has_value()) {
-                  if (!invocation->value().empty())
-                    return error() << "an if-arm effect call requires no "
-                                      "results";
-                  continue;
-                }
-                return error() << "structured Rule if arms support "
-                                "assignments, asserts and call effects";
-              }
-              if (armStatement.kind() != "Assign" ||
-                  armStatement.array("targets").size() != 1 ||
-                  armStatement.item("targets", 0).kind() != "Name" ||
-                  !armStatement.child("value"))
-                return error() << "structured Rule if arms support ordinary "
-                                  "Name assignments only";
-              StringRef armName =
-                  armStatement.item("targets", 0).string("id");
-              AstNode armRhs = armStatement.child("value");
-              if (states.contains(armName)) {
-                auto converted = lowerBoundExpression(
-                    armRhs, ownerBoundary(states.lookup(armName)), armAt,
-                    decl.symbol, armValues, instances);
-                if (failed(converted))
-                  return failure();
-                auto exact = exactType(
-                    *converted,
-                    ownerBoundary(states.lookup(armName)).contract().type,
-                    armRhs, armAt);
-                if (failed(exact))
-                  return failure();
-                createOp(armAt,
-                         armStatement.location(b.getContext(), source.path),
-                         "sac.store", {armValues.lookup(armName), *exact}, {},
-                         {});
-                continue;
-              }
-              auto value = expression(armRhs, armAt, decl.symbol, armValues,
-                                      instances);
-              if (failed(value))
-                return failure();
-              armValues[armName] = *value;
-            }
-            return success();
-          };
-          llvm::StringMap<Value> yesValues(values);
-          llvm::StringMap<Value> noValues(values);
-          if (failed(lowerArm(branch->getRegion(0), "body", yesValues)))
-            return failure();
-          if (failed(lowerArm(branch->getRegion(1), "orelse", noValues)))
-            return failure();
-          SmallVector<StringRef> merged;
-          for (const auto &entry : yesValues) {
-            StringRef name = entry.first();
-            Value incoming = values.lookup(name);
-            auto opposite = noValues.find(name);
-            if (opposite == noValues.end())
-              continue;
-            if (entry.second == incoming && opposite->second == incoming)
-              continue;
-            if (entry.second == opposite->second)
-              continue;
-            if (entry.second.getType() != opposite->second.getType())
-              return error() << "structured Rule branch local '" << name
-                             << "' changes its hardware type";
-            merged.push_back(name);
-          }
-          llvm::sort(merged);
-          SmallVector<Value> trueValues, falseValues;
-          SmallVector<Type> resultTypes;
-          for (StringRef name : merged) {
-            trueValues.push_back(yesValues.lookup(name));
-            falseValues.push_back(noValues.lookup(name));
-            resultTypes.push_back(yesValues.lookup(name).getType());
-            locals.insert(name);
-          }
-          {
-            OpBuilder thenAt =
-                OpBuilder::atBlockEnd(&branch->getRegion(0).front());
-            OpBuilder elseAt =
-                OpBuilder::atBlockEnd(&branch->getRegion(1).front());
-            createOp(thenAt, ifLoc, "sac.yield", trueValues, {}, {});
-            createOp(elseAt, ifLoc, "sac.yield", falseValues, {}, {});
-          }
-          OperationState complete(ifLoc, "sac.if");
-          complete.addOperands(guard->value);
-          complete.addTypes(resultTypes);
-          complete.addRegion()->takeBody(branch->getRegion(0));
-          complete.addRegion()->takeBody(branch->getRegion(1));
-          Operation *done = inside.create(complete);
-          branch->erase();
-          for (auto [index, name] : llvm::enumerate(merged))
-            values[name] = done->getResult(index);
           continue;
         }
         if (statement.kind() == "Return") {
