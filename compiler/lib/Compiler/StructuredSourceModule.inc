@@ -4,9 +4,40 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // operations come from the ordinary Importer; only structure and effects are
   // emitted differently.  In particular no legacy transaction or normalized
   // control-flow operation is created on this path.
-  if (decl.references && !decl.references.empty())
-    return error() << "SAC module-reference parameters are not implemented in "
-                      "the initial frontend slice";
+
+  // A module's reference parameters are ordinary inputs here: the source
+  // order mixes them with ordinary inputs, and each becomes a !ac.module_ref
+  // block argument named exactly as declared.
+  SmallVector<Port> mergedInputs;
+  {
+    llvm::StringMap<FlatSymbolRefAttr> referencesByName;
+    if (decl.references)
+      for (Attribute raw : decl.references)
+        if (auto entry = dyn_cast<DictionaryAttr>(raw))
+          if (auto name = entry.getAs<StringAttr>("name"))
+            if (auto callee = entry.getAs<FlatSymbolRefAttr>("callee"))
+              referencesByName[name.getValue()] = callee;
+    size_t inputIndex = 0;
+    AstNode args = decl.node.child("args");
+    for (size_t i = 0; i < args.array("args").size(); ++i) {
+      AstNode arg = args.item("args", i);
+      auto reference = referencesByName.find(arg.string("arg"));
+      if (reference != referencesByName.end()) {
+        mergedInputs.push_back(
+            {arg.string("arg").str(),
+             ac::ModuleRefType::get(b.getContext(), reference->second), arg,
+             std::nullopt, false});
+        continue;
+      }
+      if (inputIndex >= decl.inputs.size())
+        return error() << "module input mismatch with its declaration";
+      mergedInputs.push_back(decl.inputs[inputIndex]);
+      ++inputIndex;
+    }
+  }
+  SmallVector<Type> mergedInputTypes;
+  for (const Port &input : mergedInputs)
+    mergedInputTypes.push_back(input.type);
 
   auto signature = moduleSignatureAttrs(decl);
   if (failed(signature))
@@ -17,8 +48,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       b.getNamedAttr("source_owner", owner),
       b.getNamedAttr("parameters",
                      signature->getAs<ArrayAttr>("parameters")),
-      b.getNamedAttr("function_type", TypeAttr::get(decl.type)),
-      b.getNamedAttr("input_names", portNames(b, decl.inputs)),
+      b.getNamedAttr(
+          "function_type",
+          TypeAttr::get(FunctionType::get(b.getContext(), mergedInputTypes,
+                                          decl.type.getResults()))),
+      b.getNamedAttr("input_names", portNames(b, mergedInputs)),
       b.getNamedAttr("output_names", portNames(b, decl.outputs)),
       b.getNamedAttr("domains",
                      b.getArrayAttr({b.getStringAttr("default")})),
@@ -38,13 +72,15 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   OpBuilder at = OpBuilder::atBlockEnd(graph);
 
   llvm::StringMap<Value> moduleValues;
-  for (const Port &input : decl.inputs) {
+  for (const Port &input : mergedInputs) {
     Value value = graph->addArgument(input.type, input.node.location(
                                                    b.getContext(), source.path));
     moduleValues[input.name] = value;
-    remember(value, input.sourceKind);
-    if (input.fixedBits)
-      fixedValues.insert(value);
+    if (!isa<ac::ModuleRefType>(input.type)) {
+      remember(value, input.sourceKind);
+      if (input.fixedBits)
+        fixedValues.insert(value);
+    }
   }
   llvm::StringMap<StateOwner> states;
   llvm::StringMap<Value> stateHandles;
@@ -194,10 +230,36 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (auto found = local.find(function.string("id"));
         found != local.end()) {
       provider = &modules[found->second];
-      signature = provider->type;
       parameters = !provider->parameters.empty();
-      for (const Port &input : provider->inputs)
-        formals.push_back(input.name);
+      // Merge the reference and ordinary inputs in source order; a
+      // reference parameter is an ordinary module_ref input here.
+      llvm::StringMap<FlatSymbolRefAttr> refsByName;
+      if (provider->references)
+        for (Attribute raw : provider->references)
+          if (auto entry = dyn_cast<DictionaryAttr>(raw))
+            if (auto name = entry.getAs<StringAttr>("name"))
+              if (auto callee = entry.getAs<FlatSymbolRefAttr>("callee"))
+                refsByName[name.getValue()] = callee;
+      AstNode providerArgs = provider->node.child("args");
+      SmallVector<Type> providerInputTypes;
+      size_t providerIndex = 0;
+      for (size_t i = 0; i < providerArgs.array("args").size(); ++i) {
+        AstNode arg = providerArgs.item("args", i);
+        auto reference = refsByName.find(arg.string("arg"));
+        if (reference != refsByName.end()) {
+          formals.push_back(arg.string("arg"));
+          providerInputTypes.push_back(
+              ac::ModuleRefType::get(b.getContext(), reference->second));
+          continue;
+        }
+        if (providerIndex >= provider->inputs.size())
+          return error() << "callee input mismatch with its declaration";
+        formals.push_back(provider->inputs[providerIndex].name);
+        providerInputTypes.push_back(provider->inputs[providerIndex].type);
+        ++providerIndex;
+      }
+      signature = FunctionType::get(b.getContext(), providerInputTypes,
+                                    provider->type.getResults());
     } else if (binding->declaration) {
       if (auto type = binding->declaration->getAttrOfType<TypeAttr>(
               "function_type"))
@@ -289,8 +351,13 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (output.fixedBits)
           fixedValues.insert(result);
       }
-    return llvm::map_to_vector(evaluation->getResults(),
-                               [](Value value) { return value; });
+    // A module call evaluates to its instance handle followed by its
+    // outputs; an assignment of one fewer Name consumes the outputs and
+    // discards the handle, and an assignment of exactly one Name to an
+    // output-free module binds the handle itself.
+    SmallVector<Value> callResults{instance->getResult(0)};
+    llvm::append_range(callResults, evaluation->getResults());
+    return callResults;
   };
 
   // The source reads a Rule name as that Rule's value for this cycle. Each
@@ -424,6 +491,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           return failure();
         results.push_back(*value);
       }
+      // A module call's first result is its instance handle; an assignment
+      // of one fewer Name discards that handle and consumes the outputs.
+      if (results.size() == targets.size() + 1)
+        results.erase(results.begin());
       if (targets.size() != results.size())
         return error() << "SAC module assignment targets differ in count "
                           "from the value results";
@@ -435,6 +506,15 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     }
     if (statement.kind() == "Expr") {
       AstNode call = statement.child("value");
+      if (call.kind() == "Call" && moduleCall(call)) {
+        // A bare child Module call instantiates the callee and evaluates it;
+        // its outputs, if any, stay unused here.
+        auto callValues = expressionValues();
+        auto evaluation = structuredModuleCall(call, callValues);
+        if (failed(evaluation))
+          return failure();
+        continue;
+      }
       if (call.kind() == "Call" && call.child("func").kind() == "Name") {
         StringRef calleeName = call.child("func").string("id");
         auto ruleFound = rules.find(calleeName);
@@ -763,17 +843,26 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                                      callable.results)
                  : FunctionType::get(b.getContext(), captureTypes,
                                      callable.results);
+    SmallVector<NamedAttribute> callableAttrs{
+        at.getNamedAttr("sym_name",
+                        at.getStringAttr(declaration.string("name"))),
+        at.getNamedAttr("function_type", TypeAttr::get(callableType)),
+        at.getNamedAttr(
+            "occurrence", sourceOccurrence(at, decl.symbol, declaration))};
+    if (isMethod && !callable.inputs.empty()) {
+      SmallVector<Attribute> argumentNames;
+      for (const Port &input : callable.inputs)
+        argumentNames.push_back(at.getStringAttr(input.name));
+      callableAttrs.push_back(
+          at.getNamedAttr("argument_names", at.getArrayAttr(argumentNames)));
+    }
     Operation *rule = createOp(
         at, declaration.location(b.getContext(), source.path),
         isMethod ? "sac.method" : "sac.rule",
         llvm::map_to_vector(captures,
                             [](const auto &capture) { return capture.second; }),
         {},
-        {at.getNamedAttr("sym_name",
-                         at.getStringAttr(declaration.string("name"))),
-         at.getNamedAttr("function_type", TypeAttr::get(callableType)),
-         at.getNamedAttr(
-             "occurrence", sourceOccurrence(at, decl.symbol, declaration))},
+        callableAttrs,
         callable.syntax.guard ? 2 : 1);
 
     auto emitRegion = [&](Region &region, bool guard) -> LogicalResult {
@@ -824,6 +913,97 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                  "sac.yield", {predicate->value}, {}, {});
         return success();
       }
+
+      // A Method call on a captured module-reference handle evaluates to
+      // its results; a void Method call is an effect statement with no
+      // results. Returns std::nullopt when the call shape is not a method
+      // call on such a handle.
+      auto methodCall = [&](const AstNode &call, OpBuilder &callAt,
+                            llvm::StringMap<Value> &callValues)
+          -> FailureOr<std::optional<SmallVector<Value>>> {
+        if (call.kind() != "Call" ||
+            call.child("func").kind() != "Attribute" ||
+            call.child("func").child("value").kind() != "Name")
+          return std::optional<SmallVector<Value>>{};
+        StringRef receiverName =
+            call.child("func").child("value").string("id");
+        StringRef methodName = call.child("func").string("attr");
+        auto receiver = callValues.find(receiverName);
+        if (receiver == callValues.end())
+          return std::optional<SmallVector<Value>>{};
+        auto refType =
+            dyn_cast<ac::ModuleRefType>(receiver->second.getType());
+        if (!refType)
+          return std::optional<SmallVector<Value>>{};
+        Operation *target = SymbolTable::lookupNearestSymbolFrom(
+            rule->getParentOp(), refType.getModule());
+        // A local module's sac.module is in this unit's symbol table; an
+        // imported module's declaration lives in the header registry.
+        if (!target || (target->getName().getStringRef() != "sac.module" &&
+                        target->getName().getStringRef() != "sac.module.import"))
+          target = headers.lookupDeclaration(refType.getModule());
+        FunctionType methodType;
+        if (target && target->getName().getStringRef() == "sac.module") {
+          for (Operation &op : target->getRegion(0).front())
+            if (op.getName().getStringRef() == "sac.method" &&
+                op.getAttrOfType<StringAttr>("sym_name").getValue() ==
+                    methodName) {
+              methodType = cast<FunctionType>(
+                  op.getAttrOfType<TypeAttr>("function_type").getValue());
+              break;
+            }
+        } else if (target &&
+                   target->getName().getStringRef() == "sac.module.import") {
+          if (auto table = target->getAttrOfType<ArrayAttr>("methods"))
+            for (Attribute raw : table) {
+              auto entry = cast<DictionaryAttr>(raw);
+              auto name = entry.getAs<StringAttr>("name");
+              auto type = entry.getAs<TypeAttr>("type");
+              if (name && type && name.getValue() == methodName) {
+                methodType = cast<FunctionType>(type.getValue());
+                break;
+              }
+            }
+        }
+        if (!methodType)
+          return error() << "Method '" << methodName
+                         << "' is absent from the receiver interface";
+        size_t argCount = call.array("args").size();
+        if (argCount != methodType.getNumInputs())
+          return error() << "Method call arguments differ from Method '"
+                         << methodName << "'";
+        SmallVector<Value> actuals;
+        for (size_t index = 0; index < argCount; ++index) {
+          auto actual = expression(call.item("args", index), callAt,
+                                   decl.symbol, callValues, instances,
+                                   methodType.getInput(index));
+          if (failed(actual))
+            return failure();
+          actuals.push_back(*actual);
+        }
+        SmallVector<Type> callInputs{receiver->second.getType()};
+        // The call signature follows the evaluated actuals: declared types
+        // that differ only in provenance stay distinct MLIR types.
+        for (Value actual : actuals)
+          callInputs.push_back(actual.getType());
+        FunctionType callType = FunctionType::get(b.getContext(), callInputs,
+                                                  methodType.getResults());
+        SmallVector<Value> operands{receiver->second};
+        llvm::append_range(operands, actuals);
+        Operation *invocation = createOp(
+            callAt, call.location(b.getContext(), source.path), "sac.call",
+            operands, methodType.getResults(),
+            {callAt.getNamedAttr("interface", callAt.getStringAttr(methodName)),
+             callAt.getNamedAttr("function_type", TypeAttr::get(callType)),
+             callAt.getNamedAttr(
+                 "operandSegmentSizes",
+                 b.getDenseI32ArrayAttr(
+                     {1, static_cast<int32_t>(argCount)}))},
+            0);
+        return std::optional<SmallVector<Value>>(
+            llvm::map_to_vector(invocation->getResults(),
+                                [](Value value) { return value; }));
+      };
 
       SmallVector<Value> yielded;
       bool returned = false;
@@ -887,6 +1067,17 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                  inside.getNamedAttr(
                      "location", sourceSpan(inside, source.path, statement))});
             continue;
+          }
+          if (call.kind() == "Call") {
+            auto invocation = methodCall(call, inside, values);
+            if (failed(invocation))
+              return failure();
+            if (invocation->has_value()) {
+              if (!invocation->value().empty())
+                return error() << "a Method effect statement requires no "
+                                  "results";
+              continue;
+            }
           }
           return error() << "the initial SAC Rule slice accepts expression "
                             "statements only for log/report";
@@ -1099,6 +1290,24 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                    annotationKind(statement.child("annotation")),
                    fixedAnnotation(statement.child("annotation"))},
               true};
+        }
+        if (rhs.kind() == "Call" && !declared) {
+          auto invocation = methodCall(rhs, inside, values);
+          if (failed(invocation))
+            return failure();
+          if (invocation->has_value()) {
+            if (invocation->value().size() != 1)
+              return error()
+                     << "an assigned Method call requires one result";
+            if (locals.contains(name) &&
+                values.lookup(name).getType() !=
+                    invocation->value().front().getType())
+              return error()
+                     << "sequential Rule local changed its hardware type";
+            values[name] = invocation->value().front();
+            locals.insert(name);
+            continue;
+          }
         }
         auto value = declared
                          ? lowerBoundExpression(rhs, *declared, inside,
