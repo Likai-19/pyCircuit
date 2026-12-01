@@ -373,6 +373,120 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     return callResults;
   };
 
+  // A queue allocation declares one sac.queue resource with its raw sides
+  // bound to module inputs: ac.queue[T](depth=, latency=, ready_policy=,
+  // in_valid=, in_data=, out_ready=).
+  auto structuredQueue = [&](const AstNode &call, StringRef name,
+                             llvm::StringMap<Value> &callValues)
+      -> FailureOr<Value> {
+    AstNode function = call.child("func");
+    auto payload = portType(function.child("slice"), decl.symbol);
+    if (failed(payload))
+      return failure();
+    ac::StaticExprAttr depthExpr, latencyExpr;
+    StringRef policy = "downstream_pop";
+    std::optional<AstNode> inValidNode, inDataNode, outReadyNode;
+    llvm::StringSet<> seen;
+    if (!call.array("args").empty())
+      return error()
+             << "queue bindings and configuration are keyword-only";
+    for (size_t i = 0; i < call.array("keywords").size(); ++i) {
+      auto keyword = call.item("keywords", i);
+      auto key = dyn_cast_or_null<StringAttr>(keyword.get("arg"));
+      if (!key || !seen.insert(key.getValue()).second)
+        return error() << "unknown or repeated queue argument";
+      StringRef field = key.getValue();
+      if (field == "depth" || field == "latency") {
+        auto expression = staticExpr(keyword.child("value"), decl.symbol);
+        if (failed(expression))
+          return failure();
+        if (field == "depth")
+          depthExpr = *expression;
+        else
+          latencyExpr = *expression;
+      } else if (field == "ready_policy") {
+        auto value = keyword.child("value");
+        auto text = value.kind() == "Constant"
+                        ? dyn_cast_or_null<StringAttr>(value.get("value"))
+                        : StringAttr();
+        if (!text)
+          return error() << "queue ready_policy requires a static string";
+        policy = text.getValue();
+      } else if (field == "in_valid") {
+        inValidNode = keyword.child("value");
+      } else if (field == "in_data") {
+        inDataNode = keyword.child("value");
+      } else if (field == "out_ready") {
+        outReadyNode = keyword.child("value");
+      } else {
+        return error() << "unknown queue argument '" << field << "'";
+      }
+    }
+    if (policy != "local_occupancy" && policy != "downstream_pop")
+      return error() << "queue ready_policy requires 'local_occupancy' or "
+                        "'downstream_pop'";
+    ac::HardwareAnalysis analysis(*body);
+    auto configuration = [&](ac::StaticExprAttr expr,
+                             int64_t fallback) -> FailureOr<int64_t> {
+      if (!expr)
+        return fallback;
+      auto value = analysis.evaluateStatic(
+          expr, {}, at.getBlock()->getParentOp());
+      if (failed(value))
+        return failure();
+      auto integer = dyn_cast<ac::MathIntAttr>(*value);
+      if (!integer)
+        return error() << "queue configuration requires a static integer";
+      int64_t parsed = 0;
+      if (integer.getCanonicalValue().getAsInteger(10, parsed))
+        return error() << "queue configuration requires a static integer";
+      return parsed;
+    };
+    auto depth = configuration(depthExpr, 2);
+    auto latency = configuration(latencyExpr, 1);
+    if (failed(depth) || failed(latency))
+      return failure();
+    SmallVector<Value> bindings;
+    SmallVector<int32_t> segments;
+    auto raw = [&](std::optional<AstNode> node,
+                   Type expected) -> LogicalResult {
+      if (!node) {
+        segments.push_back(0);
+        return success();
+      }
+      auto value = expression(*node, at, decl.symbol, callValues, instances);
+      if (failed(value))
+        return failure();
+      // The verifier requires the exact element type on in_data; a Bits
+      // value that differs only in provenance is retyped with an identity.
+      if (expected && (*value).getType() != expected) {
+        auto converted = exactType(*value, expected, *node, at);
+        if (failed(converted))
+          return failure();
+        *value = *converted;
+      }
+      bindings.push_back(*value);
+      segments.push_back(1);
+      return success();
+    };
+    if (failed(raw(inValidNode, Type())) ||
+        failed(raw(inDataNode, *payload)) ||
+        failed(raw(outReadyNode, Type())))
+      return failure();
+    return createOp(
+               at, call.location(b.getContext(), source.path), "sac.queue",
+               bindings,
+               {ac::QueueType::get(b.getContext(), *payload)},
+               {at.getNamedAttr("sym_name", at.getStringAttr(name)),
+                at.getNamedAttr("element", TypeAttr::get(*payload)),
+                at.getNamedAttr("depth", at.getI64IntegerAttr(*depth)),
+                at.getNamedAttr("latency", at.getI64IntegerAttr(*latency)),
+                at.getNamedAttr("policy", at.getStringAttr(policy)),
+                at.getNamedAttr("operandSegmentSizes",
+                                b.getDenseI32ArrayAttr(segments))})
+        ->getResult(0);
+  };
+
   // The source reads a Rule name as that Rule's value for this cycle. Each
   // declared Rule result is one sac.result in the module graph.
   auto ruleResults = [&](const AstNode &element) -> bool {
@@ -502,6 +616,20 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             moduleValues[leaf.string("id")] = aliased->second;
           continue;
         }
+      }
+      // A queue allocation declares a module resource:
+      // ac.queue[T](depth=, latency=, ready_policy=, in_valid=, in_data=,
+      // out_ready=) binds its raw sides to module inputs.
+      if (target.kind() == "Name" && rhs.kind() == "Call" &&
+          rhs.child("func").kind() == "Subscript" &&
+          intrinsic(rhs.child("func").child("value"), "queue")) {
+        if (targets.size() != 1)
+          return error() << "a queue allocation binds one Name";
+        auto queue = structuredQueue(rhs, target.string("id"), values);
+        if (failed(queue))
+          return failure();
+        moduleValues[target.string("id")] = *queue;
+        continue;
       }
       SmallVector<Value> results;
       if (moduleCall(rhs)) {

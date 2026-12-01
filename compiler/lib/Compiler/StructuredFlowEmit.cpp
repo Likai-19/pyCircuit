@@ -59,6 +59,11 @@ struct ChildFacts {
   uint64_t observationBase = 0;
 };
 
+struct QueueFacts {
+  gfir::QueueOp op;
+  std::string member;
+};
+
 struct RuleFacts {
   gfir::RuleOp op;
   std::string function;
@@ -86,6 +91,8 @@ struct DefinitionFacts {
   SmallVector<RuleFacts, 0> rules;
   SmallVector<MethodFacts> methods;
   SmallVector<ChildFacts> children;
+  SmallVector<QueueFacts> queues;
+  DenseMap<Operation *, unsigned> queueIndices;
   DenseMap<Operation *, unsigned> stateIndices;
   DenseMap<Operation *, unsigned> ruleIndices;
   DenseMap<Operation *, unsigned> methodIndices;
@@ -600,6 +607,16 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
   auto resultType = [&](unsigned index = 0) {
     return emitter.type(op->getResult(index).getType(), op);
   };
+  if (auto queue = dyn_cast<gfir::QueueOp>(op)) {
+    if (rule || method || helper)
+      return queue.emitOpError()
+             << "a queue declaration belongs in the module graph";
+    auto found = definition.queueIndices.find(queue);
+    if (found == definition.queueIndices.end())
+      return queue.emitOpError() << "queue is not local to this module";
+    define(queue.getHandle(), definition.queues[found->second].member);
+    return success();
+  }
   if (auto result = dyn_cast<gfir::ResultOp>(op)) {
     if (rule || method || helper)
       return result.emitOpError() << "gfir.result belongs in the module graph";
@@ -663,6 +680,37 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
     out << "    " << child.member << "->Work();\n";
     for (auto [index, output] : llvm::enumerate(call.getOutputs()))
       define(output, child.member + "->" + callee.outputMembers[index]);
+    return success();
+  }
+  if (auto call = dyn_cast<gfir::CallOp>(op); call && !rule && !method &&
+      !helper && call.getInterfaceAttr() &&
+      isa<ac::QueueType>(call.getReceiver().getType())) {
+    StringRef interface = call.getInterfaceAttr().getValue();
+    if (interface != "status")
+      return call.emitOpError() << "queue " << interface
+                               << " access requires an ordered body";
+    auto queueOp =
+        dyn_cast_or_null<gfir::QueueOp>(call.getReceiver().getDefiningOp());
+    if (!queueOp)
+      return call.emitOpError()
+             << "queue access receiver is not a local queue";
+    auto found = definition.queueIndices.find(queueOp);
+    if (found == definition.queueIndices.end())
+      return call.emitOpError() << "queue access receiver is not local";
+    QueueFacts &queue = definition.queues[found->second];
+    // The ready lane consults the output-side ready binding.
+    std::string outReady = "pyc_false";
+    if (queueOp.getOutReady()) {
+      auto expression = value(queueOp.getOutReady());
+      if (failed(expression))
+        return failure();
+      outReady = *expression;
+    }
+    if (call.getOutputs().size() != 3)
+      return call.emitOpError() << "queue status requires three results";
+    define(call.getOutputs()[0], queue.member + ".ready(" + outReady + ")");
+    define(call.getOutputs()[1], queue.member + ".valid()");
+    define(call.getOutputs()[2], queue.member + ".data()");
     return success();
   }
   if (auto call = dyn_cast<gfir::CallOp>(op); call && (rule || method)) {
@@ -1275,7 +1323,13 @@ LogicalResult StructuredEmitter::prepare() {
         facts.methodIndices[method] = facts.methods.size();
         facts.methods.push_back(
             {method, "pyc_method_" + *function, {}, {}, {}});
-      } else if (isa<gfir::QueueOp, gfir::MemoryOp>(op)) {
+      } else if (auto queue = dyn_cast<gfir::QueueOp>(op)) {
+        auto name = legal(queue.getSymName(), queue);
+        if (failed(name))
+          return failure();
+        facts.queueIndices[queue] = facts.queues.size();
+        facts.queues.push_back({queue, "pyc_queue_" + *name});
+      } else if (isa<gfir::MemoryOp>(op)) {
         return op.emitOpError()
                << "structured flow has not implemented this module resource yet";
       }
@@ -1682,6 +1736,40 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
       << "  void Work() override {\n    if (static_cast<gfsim::flow::SimModule *>(this)->Parent() == nullptr) pyc_clear_candidates();\n"
       << "    pyc_begin_round();\n";
   BodyEmitter graph(*this, definition, out);
+  for (QueueFacts &queue : definition.queues) {
+    // The bound input side stages one transfer per cycle; unbound sides
+    // stay idle and are driven inside transactions.
+    auto payloadType = type(queue.op.getElement(), queue.op);
+    if (failed(payloadType))
+      return failure();
+    std::string inValid = "pyc_false", outReady = "pyc_false";
+    std::string inData = *payloadType + "{}";
+    if (queue.op.getInValid()) {
+      auto expression = graph.value(queue.op.getInValid());
+      if (failed(expression))
+        return failure();
+      inValid = *expression;
+    }
+    if (queue.op.getInData()) {
+      auto expression = graph.value(queue.op.getInData());
+      if (failed(expression))
+        return failure();
+      inData = *expression;
+    }
+    if (queue.op.getOutReady()) {
+      auto expression = graph.value(queue.op.getOutReady());
+      if (failed(expression))
+        return failure();
+      outReady = *expression;
+    }
+    // A clocked module has no per-cycle reset wire: the queue resets only
+    // through the module's Reset().  The fixed-point root propagates its
+    // reset bit to every module of the closure.
+    const char *resetArgument =
+        program.fixedPoint ? "pyc_reset" : "pyc_false";
+    out << "    " << queue.member << ".prepare(" << resetArgument << ", "
+        << inValid << ", " << inData << ", " << outReady << ");\n";
+  }
   for (RuleFacts &rule : definition.rules) {
     SmallVector<std::string> arguments;
     for (Value capture : rule.op.getCaptures()) {
@@ -1747,6 +1835,8 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
     out << "    " << state.member << ".pendingOpen = false;\n    "
         << state.member << ".open = false;\n";
   }
+  for (QueueFacts &queue : definition.queues)
+    out << "    " << queue.member << ".commit();\n";
   for (ChildFacts &child : definition.children)
     out << "    " << child.member << "->Xfer();\n";
   out << "    pyc_commit_events();\n  }\n"
@@ -1764,9 +1854,10 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
         << state.member << ".open = false;\n    " << state.member
         << ".pendingOpen = false;\n";
   }
+  for (QueueFacts &queue : definition.queues)
+    out << "    " << queue.member << ".reset();\n";
   out << "    ResetChildren();\n  }\n"
-      << "  void ReportStat() override { ReportChildren(); }\n";
-  for (RuleFacts &rule : definition.rules)
+      << "  void ReportStat() override { ReportChildren(); }\n";  for (RuleFacts &rule : definition.rules)
     if (failed(emitRule(definition, rule, out)))
       return failure();
   for (MethodFacts &method : definition.methods)
@@ -1797,6 +1888,16 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
   }
   for (StateFacts &state : definition.states)
     out << "  pyc_cell<" << state.type << "> " << state.member << ";\n";
+  for (QueueFacts &queue : definition.queues) {
+    auto payloadType = type(queue.op.getElement(), queue.op);
+    if (failed(payloadType))
+      return failure();
+    out << "  pyc_flow_fifo<" << *payloadType << "> " << queue.member << "{"
+        << quoted(queue.op.getSymName()) << ", "
+        << queue.op.getDepthAttr().getInt() << "U, "
+        << (queue.op.getPolicy() == "downstream_pop" ? "true" : "false")
+        << "};\n";
+  }
   out << "};\n";
   for (size_t index = 1; index < components.size(); ++index)
     out << "} // namespace\n";
