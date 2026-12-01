@@ -119,26 +119,36 @@ public:
       queue_.Write(std::move(push_));
     // Rule- and method-staged transfers land on the same edge, after the
     // bound input side.
-    if (stagedPop_)
-      queue_.Pop();
+    while (stagedPops_ > 0 && !queue_.Empty())
+      queue_.Pop(), --stagedPops_;
     for (const T &staged : stagedPushes_)
       queue_.Write(Wrap(staged));
     queue_.Work();
     pop_ = false;
-    stagedPop_ = false;
+    stagedPops_ = 0;
     stagedPushes_.clear();
   }
 
   // One staged transfer from an ordered body: push queues the payload and
   // pop removes the head, both applied by commit on this cycle's edge.
+  // A failed transaction discards its journal through tx_abort.
+  bool tx_pop_ok() const { return queue_.Size() > stagedPops_; }
+  bool tx_push_ok() const {
+    return queue_.Size() + queue_.SizeW() + stagedPushes_.size() <
+           (uint32_t)queue_.MaxSize();
+  }
   void stage_push(const T &data) { stagedPushes_.push_back(data); }
-  void stage_pop() { stagedPop_ = true; }
+  void stage_pop() { ++stagedPops_; }
+  void tx_abort() {
+    stagedPops_ = 0;
+    stagedPushes_.clear();
+  }
 
   void reset() {
     queue_.Reset();
     push_.reset();
     pop_ = reset_ = false;
-    stagedPop_ = false;
+    stagedPops_ = 0;
     stagedPushes_.clear();
   }
 
@@ -156,7 +166,7 @@ private:
   std::shared_ptr<T> push_;
   bool pop_ = false;
   bool reset_ = false;
-  bool stagedPop_ = false;
+  uint32_t stagedPops_ = 0;
   std::vector<T> stagedPushes_;
 };
 

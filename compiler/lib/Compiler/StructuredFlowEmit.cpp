@@ -742,8 +742,9 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
         auto expression = value(call.getInputs().front());
         if (failed(expression))
           return failure();
-        out << "    " << queue.member << ".stage_push(" << *expression
-            << ");\n";
+        out << "    if (" << queue.member << ".tx_push_ok()) " << queue.member
+            << ".stage_push(" << *expression << ");\n"
+            << "    else return false;\n";
         return success();
       }
       if (queueInterface == "pop" || queueInterface == "peek") {
@@ -751,7 +752,9 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
           return call.emitOpError() << "queue " << queueInterface
                                     << " requires one result";
         if (queueInterface == "pop")
-          out << "    " << queue.member << ".stage_pop();\n";
+          out << "    if (" << queue.member << ".tx_pop_ok()) " << queue.member
+              << ".stage_pop();\n"
+              << "    else return false;\n";
         define(call.getOutputs().front(), queue.member + ".data()");
         return success();
       }
@@ -1653,6 +1656,9 @@ LogicalResult StructuredEmitter::emitRule(DefinitionFacts &definition,
     out << text;
   }
   out << "    return true;\n    }();\n";
+  // A failed transaction discards its staged queue transfers, own and
+  // through children, like the cell candidates above.
+  out << "    if (!pyc_fired) pyc_queue_tx_abort();\n";
   for (const std::string &cell : rule.transactionCells)
     out << "    if (pyc_fired && " << cell << ".open) {\n      " << cell
         << ".pending = " << cell << ".cand;\n      " << cell
@@ -1755,6 +1761,12 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
         << ".pendingOpen = false;\n";
   for (ChildFacts &child : definition.children)
     out << "    " << child.member << "->pyc_clear_candidates();\n";
+  out << "  }\n";
+  out << "  void pyc_queue_tx_abort() {\n";
+  for (QueueFacts &queue : definition.queues)
+    out << "    " << queue.member << ".tx_abort();\n";
+  for (ChildFacts &child : definition.children)
+    out << "    " << child.member << "->pyc_queue_tx_abort();\n";
   out << "  }\n";
   if (program.fixedPoint) {
     out << "  void pyc_propagate_reset() {\n";
