@@ -118,7 +118,9 @@ public:
     }
     // Every pop lands before every push: a full FIFO replaces its head at
     // this edge whichever side takes it, and the bound input only lands
-    // when a slot is left for it.
+    // when a slot is left for it. Credit served the passes; the commit
+    // counts real transfers only.
+    creditPops_ = 0;
     const bool push = inValid_ && room(outReady_);
     if (pop_)
       queue_.Pop();
@@ -163,6 +165,28 @@ public:
     stagedPops_ = pops;
     stagedPushes_.resize(pushes);
   }
+  // A push may spend a pop that another transaction stages later in the
+  // step. The root evaluates the step in passes: each pass credits the pops
+  // that survived the previous one, and a pass whose credited pops did not
+  // all happen overflows. A pass without credit never overflows.
+  bool tx_overflow() const {
+    uint32_t pops = stagedPops_ + (pop_ ? 1u : 0u);
+    if (pops > queue_.Size())
+      pops = queue_.Size();
+    return queue_.Size() + queue_.SizeW() - pops + stagedPushes_.size() >
+           (uint32_t)queue_.MaxSize();
+  }
+  // The pops that survived this pass become the next pass's credit;
+  // the journal is only cleared once the next pass is certain.
+  void tx_credit_pops() { creditPops_ = stagedPops_; }
+  void tx_clear_journal() {
+    stagedPops_ = 0;
+    stagedPushes_.clear();
+    marks_.clear();
+  }
+  void tx_drop_credits() { creditPops_ = 0; }
+  // True when the next pass may spend a pop of this FIFO.
+  bool tx_credited() const { return creditPops_ != 0; }
 
   void reset() {
     queue_.Reset();
@@ -171,16 +195,18 @@ public:
     inValid_ = outReady_ = false;
     stagedPops_ = 0;
     stagedPushes_.clear();
+    creditPops_ = 0;
     marks_.clear();
   }
 
 private:
   // True when one more element fits after this edge. The staged pushes take
   // their slots first; only a downstream_pop FIFO spends a pop that lands on
-  // this edge, from the bound output side or from a staged transfer.
+  // this edge, from the bound output side, a credited or a staged transfer.
   bool room(bool outReady) const {
     uint32_t pops = downstreamPop_
-                        ? stagedPops_ + (outReady && !queue_.Empty() ? 1u : 0u)
+                        ? stagedPops_ + creditPops_ +
+                              (outReady && !queue_.Empty() ? 1u : 0u)
                         : 0u;
     if (pops > queue_.Size())
       pops = queue_.Size();
@@ -205,6 +231,7 @@ private:
   uint32_t stagedPops_ = 0;
   std::vector<T> stagedPushes_;
   std::vector<std::pair<uint32_t, std::size_t>> marks_;
+  uint32_t creditPops_ = 0;
 };
 
 // select: the first value when the condition is true.

@@ -2089,6 +2089,29 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
       out << "    " << child.member << "->pyc_queue_tx_" << phase << "();\n";
     out << "  }\n";
   }
+  // Pass control of the step's queue transfers, over the whole subtree.
+  for (auto [query, method] :
+       {std::pair{"pyc_tx_overflow", "tx_overflow"},
+        std::pair{"pyc_tx_credited", "tx_credited"}}) {
+    out << "  bool " << query << "() const {\n";
+    for (QueueFacts &queue : definition.queues)
+      out << "    if (" << queue.member << "." << method << "()) return true;\n";
+    for (ChildFacts &child : definition.children)
+      out << "    if (" << child.member << "->" << query << "()) return true;\n";
+    out << "    return false;\n"
+        << "  }\n";
+  }
+  for (auto [action, method] :
+       {std::pair{"pyc_tx_credit_pops", "tx_credit_pops"},
+        std::pair{"pyc_tx_clear_journal", "tx_clear_journal"},
+        std::pair{"pyc_tx_drop_credits", "tx_drop_credits"}}) {
+    out << "  void " << action << "() {\n";
+    for (QueueFacts &queue : definition.queues)
+      out << "    " << queue.member << "." << method << "();\n";
+    for (ChildFacts &child : definition.children)
+      out << "    " << child.member << "->" << action << "();\n";
+    out << "  }\n";
+  }
   if (program.fixedPoint) {
     out << "  void pyc_propagate_reset() {\n";
     for (ChildFacts &child : definition.children)
@@ -2130,7 +2153,13 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
       return child.op.emitOpError() << "too many instance formal bindings";
   }
   out << "    BuildInnerQueues();\n    BuildChildren();\n  }\n"
-      << "  void Work() override {\n    if (static_cast<gfsim::flow::SimModule *>(this)->Parent() == nullptr) pyc_clear_candidates();\n"
+      // The root evaluates a step in passes: the first without pop credit,
+      // the second crediting the pops the first staged, and a creditless
+      // fallback when the second overflows. Only the last pass counts. A
+      // child runs once per pass of its parent.
+      << "  void Work() override {\n"
+      << "    for (unsigned pyc_pass = 0;; ++pyc_pass) {\n"
+      << "    if (static_cast<gfsim::flow::SimModule *>(this)->Parent() == nullptr) pyc_clear_candidates();\n"
       << "    pyc_begin_round();\n";
   BodyEmitter graph(*this, definition, out);
   for (QueueFacts &queue : definition.queues) {
@@ -2206,7 +2235,16 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
     if (!evaluated)
       out << "    " << child.member << "->Work();\n";
   }
-  out << "  }\n"
+  out << "    if (static_cast<gfsim::flow::SimModule *>(this)->Parent() != nullptr) break;\n"
+      << "    if (pyc_pass != 0 && !pyc_tx_overflow()) break;\n"
+      // A pass that overflowed never stands; the third pass runs without
+      // credit and always settles.
+      << "    if (pyc_pass >= 2) pyc_tx_drop_credits();\n"
+      << "    else pyc_tx_credit_pops();\n"
+      << "    if (pyc_pass == 0 && !pyc_tx_credited()) break;\n"
+      << "    pyc_tx_clear_journal();\n"
+      << "    }\n"
+      << "  }\n"
       << "  void Xfer() override {\n    pyc_publish_failure();\n"
       << "    if (pyc_failed()) return;\n";
   std::unique_ptr<BodyEmitter> resetValues;
