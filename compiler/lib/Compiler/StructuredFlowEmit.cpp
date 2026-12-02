@@ -138,6 +138,9 @@ struct DefinitionFacts {
   DenseMap<Operation *, unsigned> childIndices;
   DenseMap<Value, std::string> formalMembers;
   DenseMap<Value, std::string> inputExpressions;
+  // True when the inputs are pointers to the parent's values rather than
+  // copies: then inputExpressions dereference them.
+  bool borrowedInputs = false;
   // Total observation slots this definition's own rules carry, followed by
   // the recursive total over its child instances.
   uint64_t ownObservations = 0;
@@ -158,8 +161,10 @@ public:
       auto [argument, capture] = pair;
       captures_[argument] = capture;
       if (!isa<ac::StateType, ac::ModuleRefType, ac::QueueType,
-               ac::PrimitiveType>(capture.getType()))
+              ac::PrimitiveType>(capture.getType())) {
         expressions_[argument] = "pyc_capture_" + std::to_string(index);
+        addressable_.insert(argument);
+      }
     }
   }
 
@@ -169,6 +174,7 @@ public:
     const unsigned explicitInputs = method.op.getFunctionType().getNumInputs();
     for (auto [index, argument] :
          llvm::enumerate(method.op.getBody().front().getArguments())) {
+      addressable_.insert(argument);
       if (index < explicitInputs) {
         expressions_[argument] = "pyc_argument_" + std::to_string(index);
         continue;
@@ -191,18 +197,21 @@ public:
               func::FuncOp helper, llvm::raw_ostream &out)
       : emitter(emitter), definition(definition), helper(helper), out(out) {
     for (auto [index, argument] :
-         llvm::enumerate(helper.getBody().front().getArguments()))
+         llvm::enumerate(helper.getBody().front().getArguments())) {
       expressions_[argument] = "pyc_argument_" + std::to_string(index);
+      addressable_.insert(argument);
+    }
   }
 
   BodyEmitter(StructuredEmitter &emitter, DefinitionFacts &definition,
               llvm::raw_ostream &out)
       : emitter(emitter), definition(definition), rule(nullptr), out(out) {
-    unsigned member = 0;
     for (Value argument : definition.op.getBody().front().getArguments()) {
       if (isa<ac::ModuleRefType>(argument.getType()))
         continue;
-      expressions_[argument] = definition.inputMembers[member++];
+      // A borrowed input is read through its pointer.
+      expressions_[argument] = definition.inputExpressions.at(argument);
+      addressable_.insert(argument);
     }
   }
 
@@ -236,6 +245,10 @@ private:
   // The variable that an update of `record` may rewrite in place, or empty
   // when the update needs a copy of its own.
   std::optional<std::string> ownedVariable(Value record);
+  // An expression that names storage for `value`, to bind a reference to:
+  // its own when it lives in a variable, a parameter or a member, and a
+  // fresh copy otherwise.
+  FailureOr<std::string> lvalue(Value value, Operation *site);
 
   StructuredEmitter &emitter;
   DefinitionFacts &definition;
@@ -247,6 +260,9 @@ private:
   DenseMap<Value, std::string> expressions_;
   // Values declared ahead and assigned at first use.
   DenseMap<Value, std::function<LogicalResult()>> pending_;
+  // Values whose expression is a variable, a parameter or a member: storage
+  // that stays valid, unlike a literal or a function result.
+  DenseSet<Value> addressable_;
   // Values that live in a writable variable of this body, and the loop depth
   // at which each was declared.
   DenseSet<Value> locals_;
@@ -518,6 +534,7 @@ void BodyEmitter::define(Value result, StringRef type, StringRef expression) {
   out << "    [[maybe_unused]] const " << type << ' ' << name << " = "
       << expression << ";\n";
   expressions_[result] = name;
+  addressable_.insert(result);
 }
 
 std::string BodyEmitter::declareVariable(Value result, StringRef type,
@@ -527,7 +544,23 @@ std::string BodyEmitter::declareVariable(Value result, StringRef type,
       << (initializer.empty() ? "{}" : " = " + initializer.str()) << ";\n";
   expressions_[result] = name;
   locals_.insert(result);
+  addressable_.insert(result);
   depth_[result] = loopDepth_;
+  return name;
+}
+
+FailureOr<std::string> BodyEmitter::lvalue(Value value, Operation *site) {
+  auto expression = BodyEmitter::value(value);
+  if (failed(expression))
+    return failure();
+  if (addressable_.contains(value))
+    return expression;
+  auto valueType = emitter.type(value.getType(), site);
+  if (failed(valueType))
+    return failure();
+  const std::string name = "pyc_v" + std::to_string(next_++);
+  out << "    const " << *valueType << ' ' << name << " = " << *expression
+      << ";\n";
   return name;
 }
 
@@ -796,17 +829,31 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
     DefinitionFacts &callee = emitter.definition(child.callee);
     unsigned input = 0;
     for (Value operand : call.getInputs()) {
-      auto expression = value(operand);
+      auto expression = lvalue(operand, call);
       if (failed(expression))
         return failure();
+      // A borrowed input refers to the parent's value for this evaluation.
+      // The callee's own storage is not among those values: a result of its
+      // that feeds back into it is copied first, so the evaluation rewrites
+      // the result only after reading it.
+      const std::string own = child.member + "->";
+      if (callee.borrowedInputs && expression->rfind(own, 0) == 0) {
+        const std::string copy = "pyc_v" + std::to_string(next_++);
+        out << "    const " << callee.inputTypes[input] << ' ' << copy << " = "
+            << *expression << ";\n";
+        expression = copy;
+      }
       out << "    " << child.member << "->" << callee.inputMembers[input++]
-          << " = " << *expression << ";\n";
+          << " = " << (callee.borrowedInputs ? "&" : "") << *expression
+          << ";\n";
     }
     if (input != callee.inputMembers.size())
       return call.emitOpError() << "module evaluation input count mismatch";
     out << "    " << child.member << "->Work();\n";
-    for (auto [index, output] : llvm::enumerate(call.getOutputs()))
+    for (auto [index, output] : llvm::enumerate(call.getOutputs())) {
       define(output, child.member + "->" + callee.outputMembers[index]);
+      addressable_.insert(output);
+    }
     return success();
   }
   if (auto call = dyn_cast<gfir::CallOp>(op); call && !rule && !method &&
@@ -845,6 +892,7 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
         out << "    " << name << " = " << queue.member << ".ready("
             << *expression << ");\n";
         expressions_[lane] = name;
+        addressable_.insert(lane);
         return success();
       };
     }
@@ -1829,6 +1877,15 @@ LogicalResult StructuredEmitter::prepare() {
         facts.memories.push_back({memory, "pyc_memory_" + *name});
       }
     }
+    // A Module without Methods reads its inputs only in its own Work(), so
+    // for that one evaluation they can refer to where the parent keeps its
+    // values. The root is driven by the host, and a Method may read an input
+    // after the evaluation that bound it; both keep copies.
+    facts.borrowedInputs =
+        module != program.definitions[program.rootIndex] && facts.methods.empty();
+    if (facts.borrowedInputs)
+      for (auto &entry : facts.inputExpressions)
+        entry.second = "*" + entry.second;
     definitions_.push_back(std::move(facts));
   }
 
@@ -2278,8 +2335,15 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
       << "(std::string name, gfsim::flow::SimSystem *system = nullptr)\n"
       << "      : pyc_flow_module(std::move(name), system) {}\n";
   for (auto [type, member] :
-       llvm::zip(definition.inputTypes, definition.inputMembers))
-    out << "  " << type << ' ' << member << "{};\n";
+       llvm::zip(definition.inputTypes, definition.inputMembers)) {
+    // A borrowed input starts at a zero value: a child that no evaluation
+    // calls, one kept only for its own Rules, never gets one from a parent.
+    if (definition.borrowedInputs)
+      out << "  const " << type << " *" << member << " = &pyc_zero<" << type
+          << ">;\n";
+    else
+      out << "  " << type << ' ' << member << "{};\n";
+  }
   for (auto [type, member] :
        llvm::zip(definition.outputTypes, definition.outputMembers))
     out << "  " << type << ' ' << member << "{};\n";
@@ -2992,7 +3056,9 @@ FailureOr<FinalCppSourceParts> StructuredEmitter::run() {
       "\ntemplate <class T> struct pyc_cell {\n"
       "  T q{};\n  T cand{};\n  bool open = false;\n"
       "  T pending{};\n  bool pendingOpen = false;\n"
-      "  T reset{};\n};\n";
+      "  T reset{};\n};\n"
+      // The value of an input that no evaluation has bound yet.
+      "template <class T> inline const T pyc_zero{};\n";
   {
     llvm::raw_string_ostream out(parts.supportHeader);
     DenseSet<Operation *> records;
