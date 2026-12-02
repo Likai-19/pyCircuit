@@ -117,6 +117,21 @@ target_include_directories(pycircuit_modules PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(pycircuit_modules PUBLIC pycircuit::"""
     text += "pyc_flow_runtime" if target == "flow" else "pyc6_runtime"
     text += ")\n"
+    if target != "verilog":
+        # The C++ model is compiled where it runs, so it is tuned for that
+        # CPU: whole-record copies then use its widest moves. The option
+        # reaches every target that links the model, the bridge included.
+        # PYCIRCUIT_NATIVE_TUNE=OFF in the environment turns it off.
+        text += (
+            "option(PYCIRCUIT_NATIVE_TUNE \"Compile the model for the CPU it is built on\" ON)\n"
+            "if(PYCIRCUIT_NATIVE_TUNE)\n"
+            "  include(CheckCXXCompilerFlag)\n"
+            "  check_cxx_compiler_flag(\"-march=native\" PYCIRCUIT_HAS_MARCH_NATIVE)\n"
+            "  if(PYCIRCUIT_HAS_MARCH_NATIVE)\n"
+            "    target_compile_options(pycircuit_modules PUBLIC -march=native)\n"
+            "  endif()\n"
+            "endif()\n"
+        )
     if target == "verilog":
         text += "find_package(verilator REQUIRED)\n"
         text += "verilate(pycircuit_modules SOURCES\n"
