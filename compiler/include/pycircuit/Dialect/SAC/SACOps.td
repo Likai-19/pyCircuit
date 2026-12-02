@@ -247,8 +247,9 @@ def SAC_StepOp : SAC_Op<"step", [Terminator, MemoryEffects<[]>,
   let summary = "Carry values to the next fixed-range iteration";
   let arguments = (ins Variadic<AnyType>:$values,
       Optional<ACIR_BitsType>:$break_if);
-  let assemblyFormat =
-      "`(` $values `)` attr-dict `:` `(` type($values) `)` (`break_if` $break_if^ `:` type($break_if))?";
+  // Custom assembly: the declarative form's `(` type($values) `)` cannot parse
+  // the empty type list of a loop without carried values (`sac.step() : ()`).
+  let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }
 
