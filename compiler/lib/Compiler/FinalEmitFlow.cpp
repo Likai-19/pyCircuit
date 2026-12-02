@@ -146,7 +146,14 @@ public:
   bool tx_pop_ok() const {
     return queue_.Size() > stagedPops_ + (pop_ ? 1u : 0u);
   }
-  bool tx_push_ok() const { return room(outReady_); }
+  // A refused push is remembered for the pass: a pop staged later in the
+  // pass can make room for it only in the next one.
+  bool tx_push_ok() {
+    const bool left = room(outReady_);
+    if (!left)
+      pushRefused_ = true;
+    return left;
+  }
   void stage_push(const T &data) { stagedPushes_.push_back(data); }
   void stage_pop() { ++stagedPops_; }
   void tx_begin() { marks_.emplace_back(stagedPops_, stagedPushes_.size()); }
@@ -183,10 +190,13 @@ public:
     stagedPops_ = 0;
     stagedPushes_.clear();
     marks_.clear();
+    pushRefused_ = false;
   }
   void tx_drop_credits() { creditPops_ = 0; }
-  // True when the next pass may spend a pop of this FIFO.
-  bool tx_credited() const { return creditPops_ != 0; }
+  // True when this pass refused a push and staged, after that, a pop the
+  // credit did not know: the next pass may admit more than this one did.
+  // Every continued pass stages one pop more, so the passes end.
+  bool tx_progress() const { return pushRefused_ && stagedPops_ > creditPops_; }
 
   void reset() {
     queue_.Reset();
@@ -197,6 +207,7 @@ public:
     stagedPushes_.clear();
     creditPops_ = 0;
     marks_.clear();
+    pushRefused_ = false;
   }
 
 private:
@@ -232,6 +243,7 @@ private:
   std::vector<T> stagedPushes_;
   std::vector<std::pair<uint32_t, std::size_t>> marks_;
   uint32_t creditPops_ = 0;
+  bool pushRefused_ = false;
 };
 
 // One synchronous memory. Work stages the accesses of ordered bodies; the

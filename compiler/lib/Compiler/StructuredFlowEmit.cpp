@@ -2778,7 +2778,7 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
   // Pass control of the step's queue transfers, over the whole subtree.
   for (auto [query, method] :
        {std::pair{"pyc_tx_overflow", "tx_overflow"},
-        std::pair{"pyc_tx_credited", "tx_credited"}}) {
+        std::pair{"pyc_tx_progress", "tx_progress"}}) {
     out << "  bool " << query << "() const {\n";
     for (QueueFacts &queue : definition.queues)
       out << "    if (" << queue.member << "." << method << "()) return true;\n";
@@ -2856,11 +2856,14 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
     }
   }
   out << "    BuildInnerQueues();\n    BuildChildren();\n  }\n"
-      // The root evaluates a step in passes: the first without pop credit,
-      // the second crediting the pops the first staged, and a creditless
-      // fallback when the second overflows. Only the last pass counts. A
-      // child runs once per pass of its parent.
+      // The root evaluates a step in passes. The first grants no pop credit;
+      // each later one credits the pops the previous pass staged, so a push
+      // that a later pop of the same pass makes room for is admitted next
+      // time. The passes stop when no such pair is left, or without credit
+      // when a credited pop did not stage again. Only the last pass counts.
+      // A child runs once per pass of its parent.
       << "  void Work() override {\n"
+      << "    bool pyc_settled = false;\n"
       << "    for (unsigned pyc_pass = 0;; ++pyc_pass) {\n"
       << "    if (static_cast<gfsim::flow::SimModule *>(this)->Parent() == nullptr) pyc_clear_candidates();\n"
       << "    pyc_begin_round();\n";
@@ -2949,13 +2952,16 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
     if (!evaluated)
       out << "    " << child.member << "->Work();\n";
   }
-  out << "    if (static_cast<gfsim::flow::SimModule *>(this)->Parent() != nullptr) break;\n"
-      << "    if (pyc_pass != 0 && !pyc_tx_overflow()) break;\n"
-      // A pass that overflowed never stands; the third pass runs without
-      // credit and always settles.
-      << "    if (pyc_pass >= 2) pyc_tx_drop_credits();\n"
-      << "    else pyc_tx_credit_pops();\n"
-      << "    if (pyc_pass == 0 && !pyc_tx_credited()) break;\n"
+  out << "    if (static_cast<gfsim::flow::SimModule *>(this)->Parent() != nullptr || pyc_settled) break;\n"
+      // A credited pop that did not stage again leaves a push without its
+      // room: the pass overflows, and the step settles without credit.
+      << "    if (pyc_pass != 0 && pyc_tx_overflow()) {\n"
+      << "      pyc_tx_drop_credits();\n      pyc_tx_clear_journal();\n"
+      << "      pyc_settled = true;\n      continue;\n    }\n"
+      // A pop staged after a push of the same FIFO was refused makes room
+      // for it only in the next pass. Without such a pair this pass stands.
+      << "    if (!pyc_tx_progress()) break;\n"
+      << "    pyc_tx_credit_pops();\n"
       << "    pyc_tx_clear_journal();\n"
       << "    }\n"
       << "  }\n"
