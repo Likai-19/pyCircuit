@@ -1614,9 +1614,27 @@ LogicalResult BodyEmitter::emit() {
     return success();
   }
   if (!rule && !method) {
+    // A value that only state initializers read is a reset value, which
+    // Build() evaluates once; no step needs it. An unused operation keeps
+    // its evaluation: a module evaluation runs its child for the effect.
+    DenseSet<Operation *> initialOnly;
+    std::function<bool(Operation *)> feedsOnlyInitials =
+        [&](Operation *candidate) {
+          if (initialOnly.contains(candidate))
+            return true;
+          if (candidate->use_empty())
+            return false;
+          for (Operation *user : candidate->getUsers())
+            if (!isa<gfir::VarOp>(user) && !feedsOnlyInitials(user))
+              return false;
+          initialOnly.insert(candidate);
+          return true;
+        };
     for (Operation &op : definition.op.getBody().front()) {
       if (isa<gfir::VarOp, gfir::RuleOp, gfir::MethodOp, gfir::InstanceOp,
               gfir::YieldOp>(op))
+        continue;
+      if (feedsOnlyInitials(&op))
         continue;
       if (op.getNumResults() != 0 || isa<gfir::CallOp, func::CallOp>(op)) {
         if (failed(materialize(&op)))
@@ -2330,6 +2348,19 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
     if (parameter != child.op.getParams().size())
       return child.op.emitOpError() << "too many instance formal bindings";
   }
+  // The reset value is closed, so one evaluation per instance serves every
+  // commit edge and every Reset() of it.
+  if (!definition.states.empty()) {
+    BodyEmitter initialValues(*this, definition, out);
+    for (StateFacts &state : definition.states) {
+      if (failed(validateClosedInitial(state.op.getInitial())))
+        return failure();
+      auto initialValue = initialValues.value(state.op.getInitial());
+      if (failed(initialValue))
+        return failure();
+      out << "    " << state.member << ".reset = " << *initialValue << ";\n";
+    }
+  }
   out << "    BuildInnerQueues();\n    BuildChildren();\n  }\n"
       // The root evaluates a step in passes: the first without pop credit,
       // the second crediting the pops the first staged, and a creditless
@@ -2425,20 +2456,14 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
       << "  }\n"
       << "  void Xfer() override {\n    pyc_publish_failure();\n"
       << "    if (pyc_failed()) return;\n";
-  std::unique_ptr<BodyEmitter> resetValues;
-  if (program.fixedPoint)
-    resetValues = std::make_unique<BodyEmitter>(*this, definition, out);
   for (StateFacts &state : definition.states) {
-    if (resetValues) {
+    if (program.fixedPoint) {
       // The synchronous reset wins over the transaction candidate, as it does
       // for a register with a reset term.
       if (failed(validateClosedInitial(state.op.getInitial())))
         return failure();
-      auto initialValue = resetValues->value(state.op.getInitial());
-      if (failed(initialValue))
-        return failure();
       out << "    if (pyc_reset.toBool()) {\n      " << state.member
-          << ".q = " << *initialValue << ";\n    } else if (" << state.member
+          << ".q = " << state.member << ".reset;\n    } else if (" << state.member
           << ".pendingOpen) " << state.member << ".q = " << state.member
           << ".pending;\n";
     } else {
@@ -2456,19 +2481,12 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
     out << "    " << child.member << "->Xfer();\n";
   out << "    pyc_commit_events();\n  }\n"
       << "  void Reset() override {\n    pyc_begin_round();\n";
-  BodyEmitter initialValues(*this, definition, out);
-  for (StateFacts &state : definition.states) {
-    if (failed(validateClosedInitial(state.op.getInitial())))
-      return failure();
-    auto initialValue = initialValues.value(state.op.getInitial());
-    if (failed(initialValue))
-      return failure();
-    out << "    " << state.member << ".q = " << *initialValue << ";\n    "
-        << state.member << ".cand = " << state.member << ".q;\n    "
-        << state.member << ".pending = " << state.member << ".q;\n    "
-        << state.member << ".open = false;\n    " << state.member
+  for (StateFacts &state : definition.states)
+    out << "    " << state.member << ".q = " << state.member
+        << ".reset;\n    " << state.member << ".cand = " << state.member
+        << ".q;\n    " << state.member << ".pending = " << state.member
+        << ".q;\n    " << state.member << ".open = false;\n    " << state.member
         << ".pendingOpen = false;\n";
-  }
   for (QueueFacts &queue : definition.queues)
     out << "    " << queue.member << ".reset();\n";
   for (MemoryFacts &memory : definition.memories)
@@ -2924,7 +2942,8 @@ FailureOr<FinalCppSourceParts> StructuredEmitter::run() {
   parts.supportHeader +=
       "\ntemplate <class T> struct pyc_cell {\n"
       "  T q{};\n  T cand{};\n  bool open = false;\n"
-      "  T pending{};\n  bool pendingOpen = false;\n};\n";
+      "  T pending{};\n  bool pendingOpen = false;\n"
+      "  T reset{};\n};\n";
   {
     llvm::raw_string_ostream out(parts.supportHeader);
     DenseSet<Operation *> records;
