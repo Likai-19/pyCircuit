@@ -24,6 +24,7 @@ mlir::LogicalResult verifyHardwareStateMaterialization(
 
 namespace acir {
 std::unique_ptr<mlir::Pass> createLowerTransactionsPass();
+std::unique_ptr<mlir::Pass> createLowerStructuredGFIRPass();
 void registerGFIRToHWIRPasses();
 } // namespace acir
 #endif

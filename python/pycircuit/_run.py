@@ -63,17 +63,25 @@ def run_command(
         raise _DriverError("execution must be functional or timing")
     if ir not in ("acir", "structured"):
         raise _DriverError("IR must be acir or structured")
-    if ir == "structured" and target != "flow":
-        raise _DriverError("structured IR currently requires --target flow")
-    if ir == "structured" and (
-        inputs is not None
-        or execution == "functional"
-        or (memory is None and (execution is not None or model is not None))
-        or (memory is not None and execution != "timing")
-    ):
-        raise _DriverError(
-            "structured flow supports closed Systems or timing/model clocked-memory execution"
-        )
+    if ir == "structured":
+        if target == "cpp":
+            if execution != "timing" or model is None or memory is None:
+                raise _DriverError(
+                    "structured C++ requires --execution timing, --model and --memory"
+                )
+        elif target == "flow":
+            if (
+                inputs is not None
+                or execution == "functional"
+                or (memory is None and (execution is not None or model is not None))
+                or (memory is not None and execution != "timing")
+            ):
+                raise _DriverError(
+                    "structured flow supports closed Systems or "
+                    "timing/model clocked-memory execution"
+                )
+        else:
+            raise _DriverError("structured IR requires --target cpp or flow")
     if target == "flow" and (execution == "functional" or inputs is not None):
         raise _DriverError("flow supports cycle-level timing and clocked memory inputs")
     if memory is not None and (

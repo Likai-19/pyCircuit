@@ -8,6 +8,8 @@
 # ACIRToGFIR conversion stage or to the emitters.
 add_acir_library(GFIRToHWIR SOURCES
   LowerTransactions.cpp
+  LowerStructured.cpp
+  LowerStructuredValues.cpp
   PassRegistration.cpp
   LINK_LIBRARIES
     ACIRConversionCommon
@@ -17,6 +19,7 @@ add_acir_library(GFIRToHWIR SOURCES
     GFIRDialect
     HWIRValidation
     PycircuitStateInterfaces
+    MLIRFuncDialect
     MLIRPass
 )
 target_include_directories(GFIRToHWIR PRIVATE

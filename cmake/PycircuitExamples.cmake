@@ -44,8 +44,14 @@ function(pycircuit_add_example name)
   if(NOT PYC_EXAMPLE_IR MATCHES "^(acir|structured)$")
     message(FATAL_ERROR "PYC_EXAMPLE_IR must be acir or structured")
   endif()
-  if(PYC_EXAMPLE_IR STREQUAL "structured" AND NOT PYC_EXAMPLE_RUN_TARGET STREQUAL "flow")
-    message(FATAL_ERROR "Structured IR currently requires the flow run target")
+  if(PYC_EXAMPLE_IR STREQUAL "structured")
+    if(PYC_EXAMPLE_RUN_TARGET STREQUAL "cpp")
+      if(NOT PYC_EXAMPLE_EXECUTION STREQUAL "timing" OR NOT PYC_EXAMPLE_MODEL_TOP)
+        message(FATAL_ERROR "Structured C++ requires a timing execution model")
+      endif()
+    elseif(NOT PYC_EXAMPLE_RUN_TARGET STREQUAL "flow")
+      message(FATAL_ERROR "Structured IR requires the cpp or flow run target")
+    endif()
   endif()
   set(_source_ir_args)
   set(_body_extension ac)
@@ -243,13 +249,37 @@ function(pycircuit_add_example name)
   if(PYC_EXAMPLE_MODEL_TOP)
     set(EX_TOP "${PYC_EXAMPLE_MODEL_TOP}")
   endif()
-  add_custom_command(OUTPUT "${_final}"
-    COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" ${_execution_args} -o "${_final}" --replace
-    DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
+  set(_hardware_targets "")
+  if(PYC_EXAMPLE_IR STREQUAL "structured")
+    set(_structured "${CMAKE_CURRENT_BINARY_DIR}/structured")
+    set(_structured_ir "${_structured}/design.gfir.mlir")
+    set(_structured_outputs "${_structured}/gfir.json" "${_structured_ir}")
+    add_custom_command(OUTPUT "${_structured}/gfir.json"
+      BYPRODUCTS "${_structured_ir}"
+      COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_structured}"
+      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" --ir structured -o "${_structured}" --replace
+      DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
+    if(PYC_EXAMPLE_RUN_TARGET STREQUAL "cpp")
+      get_filename_component(_driver_dir "${PYC_DRIVER}" DIRECTORY)
+      set(_opt "${_driver_dir}/pycircuit-opt${CMAKE_EXECUTABLE_SUFFIX}")
+      if(NOT EXISTS "${_opt}")
+        message(FATAL_ERROR "Installed compiler helper is missing: ${_opt}")
+      endif()
+      add_custom_command(OUTPUT "${_final}"
+        COMMAND "${_opt}" "${_structured_ir}" --gfir-to-hwir --ac-verify-hardware -o "${_final}"
+        DEPENDS ${_structured_outputs} "${_opt}" VERBATIM)
+      set(_hardware_targets cpp)
+    endif()
+  else()
+    add_custom_command(OUTPUT "${_final}"
+      COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" ${_execution_args} -o "${_final}" --replace
+      DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
+    set(_hardware_targets cpp verilog)
+  endif()
   if(PYC_EXAMPLE_RTL_MODE AND NOT PYC_EXAMPLE_RTL_MODE MATCHES "^(managed|physical)$")
     message(FATAL_ERROR "PYC_EXAMPLE_RTL_MODE must be managed or physical")
   endif()
-  foreach(_target cpp verilog)
+  foreach(_target IN LISTS _hardware_targets)
     set(_rtl_mode_args)
     if(_target STREQUAL "verilog" AND PYC_EXAMPLE_RTL_MODE)
       list(APPEND _rtl_mode_args --rtl-mode "${PYC_EXAMPLE_RTL_MODE}")
@@ -317,16 +347,10 @@ function(pycircuit_add_example name)
   if(PYC_EXAMPLE_RUN_TARGET STREQUAL "flow")
     if(PYC_EXAMPLE_IR STREQUAL "structured")
       # Structured flow consumes the closed SGFIR package directly.
-      set(_structured "${CMAKE_CURRENT_BINARY_DIR}/structured")
-      add_custom_command(OUTPUT "${_structured}/gfir.json"
-        BYPRODUCTS "${_structured}/design.gfir.mlir"
-        COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${_structured}"
-        COMMAND "${PYC_DRIVER}" link ${_unit_dirs} --top "${EX_TOP}" --ir structured -o "${_structured}" --replace
-        DEPENDS ${_link_inputs} ${_helpers} VERBATIM)
       add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/flow/generated.json"
         COMMAND "${Python3_EXECUTABLE}" "${_prepare}" "${CMAKE_CURRENT_BINARY_DIR}/flow"
         COMMAND "${PYC_DRIVER}" emit "${_structured}" --input-stage gfir --target flow -o "${CMAKE_CURRENT_BINARY_DIR}/flow" --replace
-        DEPENDS "${_structured}/gfir.json" "${_structured}/design.gfir.mlir" ${_helpers} VERBATIM)
+        DEPENDS ${_structured_outputs} ${_helpers} VERBATIM)
     else()
       # The legacy high-level target consumes the routed anchor of the same unit set.
       set(_anchor "${CMAKE_CURRENT_BINARY_DIR}/anchor")
