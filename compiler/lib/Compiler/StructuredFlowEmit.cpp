@@ -15,6 +15,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringSet.h"
@@ -24,6 +25,7 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -151,6 +153,31 @@ struct DefinitionFacts {
   // outputFieldOf names the field of each output in it.
   Operation *outputCall = nullptr;
   SmallVector<std::string> outputFieldOf;
+};
+
+// One access to a memory port that the evaluation of a Rule may stage: the
+// memory, the receiver keys from the Rule's definition to the definition
+// that owns the memory, the branch arms on the way, and the access itself.
+// A key is "self", a child's member or a formal's member.
+struct PortAccess {
+  gfir::MemoryOp memory;
+  SmallVector<std::string> path;
+  bool write = false;
+  unsigned port = 0;
+  // Iterations of the loops around the access.
+  unsigned trip = 1;
+  SmallVector<std::pair<Operation *, unsigned>> arms;
+  Operation *op = nullptr;
+  // The Methods entered from the Rule body to reach it, and the call of the
+  // Rule body it descends from: one Method body serves every call site.
+  SmallVector<StringRef> via;
+  Operation *entry = nullptr;
+};
+
+// The memory port accesses of one Rule and the guards at its head.
+struct RulePortAccesses {
+  SmallVector<Value> guards;
+  SmallVector<PortAccess> accesses;
 };
 
 // Where a Module's output lives: its own member, or a field of the result
@@ -549,6 +576,17 @@ private:
       DefinitionFacts &owner, Operation *ordered, StringRef object,
       DenseSet<Operation *> &active, SmallVectorImpl<std::string> &cells,
       SmallVectorImpl<StateFacts *> &writes);
+  // One physical memory port takes one request and one write per step. Two
+  // accesses to one port of one instance are refused unless they are proved
+  // apart: on different arms of one branch of a Rule, or under guards that
+  // complement each other. An access inside a loop of several iterations is
+  // refused on its own. Nothing is emitted for a refused design.
+  LogicalResult checkMemoryPorts();
+  LogicalResult collectPortAccesses(
+      DefinitionFacts &owner, Block &body, ArrayRef<std::string> prefix,
+      ArrayRef<std::pair<Operation *, unsigned>> arms, unsigned trip,
+      ArrayRef<StringRef> via, Operation *entry,
+      const DenseMap<Value, Value> &captures, RulePortAccesses &out);
 
   ModuleOp package;
   StructuredProgram program;
@@ -2386,7 +2424,7 @@ LogicalResult StructuredEmitter::prepare() {
   // No multi-writer restriction: like the routed flow, a cell's candidate
   // opens on the first write and later rules write the same cell in their
   // own sequential transactions.
-  return success();
+  return checkMemoryPorts();
 }
 
 LogicalResult StructuredEmitter::collectTransactionCells(
@@ -2494,6 +2532,355 @@ LogicalResult StructuredEmitter::collectTransactionCells(
     return success();
   };
   return visitBlock(*body);
+}
+
+// The accesses one block of an ordered body stages: `prefix` is the receiver
+// keys from the Rule's definition outward, `arms` the branch arms on the way
+// and `trip` the iterations of the loops around. A Method call contributes
+// the accesses of its body behind its receiver key, under `via` and `entry`.
+LogicalResult StructuredEmitter::collectPortAccesses(
+    DefinitionFacts &owner, Block &body, ArrayRef<std::string> prefix,
+    ArrayRef<std::pair<Operation *, unsigned>> arms, unsigned trip,
+    ArrayRef<StringRef> via, Operation *entry,
+    const DenseMap<Value, Value> &captures, RulePortAccesses &out) {
+  for (Operation &op : body) {
+    if (auto branch = dyn_cast<gfir::IfOp>(op)) {
+      for (unsigned arm = 0; arm != 2; ++arm) {
+        auto deeper = llvm::to_vector(arms);
+        deeper.emplace_back(&op, arm);
+        if (failed(collectPortAccesses(
+                owner,
+                arm == 0 ? branch.getThenBody().front()
+                         : branch.getElseBody().front(),
+                prefix, deeper, trip, via, entry, captures, out)))
+          return failure();
+      }
+      continue;
+    }
+    if (auto loop = dyn_cast<gfir::LoopOp>(op)) {
+      if (failed(collectPortAccesses(owner, loop.getBody().front(), prefix,
+                                     arms, trip * loop.getTripCount(), via,
+                                     entry, captures, out)))
+        return failure();
+      continue;
+    }
+    auto call = dyn_cast<gfir::CallOp>(op);
+    if (!call || !call.getInterfaceAttr())
+      continue;
+    StringRef interface = call.getInterfaceAttr().getValue();
+    if (!call.getSelfAttr() &&
+        isa<ac::QueueType>(call.getReceiver().getType()))
+      continue;
+    if (!call.getSelfAttr() &&
+        isa<ac::PrimitiveType>(call.getReceiver().getType())) {
+      // A memory access; a result read claims no port.
+      if (interface != "request" && interface != "write")
+        continue;
+      Value handle = call.getReceiver();
+      while (auto argument = dyn_cast<BlockArgument>(handle)) {
+        auto captured = captures.find(argument);
+        if (captured == captures.end())
+          break;
+        handle = captured->second;
+      }
+      auto memory = handle.getDefiningOp<gfir::MemoryOp>();
+      if (!memory || !owner.memoryIndices.count(memory))
+        return call->emitOpError() << "memory access receiver is not local";
+      PortAccess access;
+      access.memory = memory;
+      access.path.assign(prefix.begin(), prefix.end());
+      access.write = interface == "write";
+      if (auto port = call.getPortAttr())
+        access.port = static_cast<unsigned>(port.getInt());
+      access.trip = trip;
+      access.arms.assign(arms.begin(), arms.end());
+      access.via.assign(via.begin(), via.end());
+      access.entry = entry ? entry : &op;
+      access.op = &op;
+      out.accesses.push_back(std::move(access));
+      continue;
+    }
+    // A Method call: its accesses join the Rule's, behind the receiver.
+    DefinitionFacts *target = &owner;
+    auto deeper = llvm::to_vector(prefix);
+    auto deeperVia = llvm::to_vector(via);
+    deeperVia.push_back(interface);
+    DenseMap<Value, Value> calleeCaptures;
+    if (!call.getSelfAttr()) {
+      auto resolved = definitionForRef(call.getReceiver().getType(), call);
+      if (failed(resolved))
+        return failure();
+      target = *resolved;
+      auto key = receiverExpression(owner, call.getReceiver(), captures);
+      if (failed(key))
+        return failure();
+      deeper.push_back(*key);
+    }
+    gfir::MethodOp method =
+        gfir::findMethod(target->op, call.getInterfaceAttr());
+    auto found = target->methodIndices.find(method.getOperation());
+    if (found == target->methodIndices.end())
+      return call->emitOpError()
+             << "called method is not defined by the receiver";
+    const unsigned explicitInputs = method.getFunctionType().getNumInputs();
+    for (auto [index, argument] :
+         llvm::enumerate(method.getBody().front().getArguments()))
+      if (index >= explicitInputs)
+        calleeCaptures[argument] =
+            method.getCaptures()[index - explicitInputs];
+    if (failed(collectPortAccesses(*target, method.getBody().front(), deeper,
+                                   arms, trip, deeperVia, &op, calleeCaptures,
+                                   out)))
+      return failure();
+  }
+  return success();
+}
+
+LogicalResult StructuredEmitter::checkMemoryPorts() {
+  DenseMap<Operation *, RulePortAccesses> rules;
+  for (DefinitionFacts &definition : definitions_)
+    for (RuleFacts &rule : definition.rules) {
+      Block &body = rule.op.getBody().front();
+      RulePortAccesses &collected = rules[rule.op.getOperation()];
+      DenseMap<Value, Value> captures;
+      for (auto [argument, capture] :
+           llvm::zip(body.getArguments(), rule.op.getCaptures()))
+        captures[argument] = capture;
+      // The reads and comparisons a guard is built from precede it in the
+      // body, so this takes every guard rather than a leading run.
+      for (Operation &op : body)
+        if (auto guard = dyn_cast<gfir::GuardOp>(op))
+          collected.guards.push_back(guard.getPredicate());
+      if (failed(collectPortAccesses(definition, body, {}, {}, 1, {}, nullptr,
+                                     captures, collected)))
+        return failure();
+    }
+  if (llvm::none_of(rules, [](const auto &entry) {
+        return !entry.second.accesses.empty();
+      }))
+    return success();
+
+  // One instance of the root closure: its path of instance names and, per
+  // formal, the instance bound to it.
+  struct Instance {
+    SmallVector<std::string> path;
+    DefinitionFacts *definition = nullptr;
+    std::map<std::string, SmallVector<std::string>> bindings;
+  };
+  std::vector<Instance> instances;
+  std::map<std::string, unsigned> byPath;
+  auto join = [](ArrayRef<std::string> path) {
+    return llvm::join(path, "/");
+  };
+  // The instance path as the runtime names it in its records.
+  auto display = [](const SmallVector<std::string> &path) -> std::string {
+    return path.empty() ? std::string("root")
+                        : "root/" + llvm::join(path, "/");
+  };
+  // The instance a receiver key names, seen from the instance at `path`.
+  auto step = [&](const SmallVector<std::string> &path,
+                  const std::string &key) -> SmallVector<std::string> {
+    if (key.starts_with("pyc_formal_"))
+      return instances[byPath[join(path)]].bindings.find(key)->second;
+    auto child = path;
+    child.push_back(key.substr(std::string("pyc_child_").size()));
+    return child;
+  };
+  std::function<LogicalResult(DefinitionFacts &, SmallVector<std::string>,
+                              std::map<std::string, SmallVector<std::string>>)>
+      instantiate =
+          [&](DefinitionFacts &definition, SmallVector<std::string> path,
+              std::map<std::string, SmallVector<std::string>> bindings)
+          -> LogicalResult {
+    byPath[join(path)] = instances.size();
+    instances.push_back({path, &definition, std::move(bindings)});
+    for (ChildFacts &child : definition.children) {
+      DefinitionFacts &callee = definitions_[child.callee];
+      std::map<std::string, SmallVector<std::string>> childBindings;
+      for (auto [index, argument] : llvm::enumerate(
+               callee.op.getBody().front().getArguments())) {
+        if (!isa<ac::ModuleRefType>(argument.getType()))
+          continue;
+        auto binding = receiverExpression(
+            definition, child.op.getParams()[index], DenseMap<Value, Value>());
+        if (failed(binding))
+          return failure();
+        childBindings[callee.formalMembers.at(argument)] = step(path, *binding);
+      }
+      auto childPath = path;
+      childPath.push_back(std::string(child.op.getSymName()));
+      if (failed(instantiate(callee, childPath, std::move(childBindings))))
+        return failure();
+    }
+    return success();
+  };
+  if (failed(instantiate(definitions_[program.rootIndex], {}, {})))
+    return failure();
+
+  // Where an access of a Rule of one instance lands: the display path of the
+  // memory instance it reaches, and the instance whose Rule stages it.
+  struct Landing {
+    std::string memory;
+    std::string instance;
+    RulePortAccesses *ruleAccesses = nullptr;
+    Operation *rule = nullptr;
+    PortAccess *access = nullptr;
+  };
+  std::map<std::string, SmallVector<Landing, 4>> ports;
+  for (const Instance &instance : instances)
+    for (RuleFacts &rule : instance.definition->rules) {
+      // Every Rule is in the map since the collection, and find inserts
+      // nothing, so the pointer a landing keeps stays valid.
+      auto found = rules.find(rule.op.getOperation());
+      if (found == rules.end())
+        return rule.op.emitOpError() << "memory accesses were not collected";
+      RulePortAccesses *collected = &found->second;
+      for (PortAccess &access : collected->accesses) {
+        auto owner = instance.path;
+        for (const std::string &key : access.path)
+          if (key != "self")
+            owner = step(owner, key);
+        Landing landing;
+        landing.instance = display(instance.path);
+        landing.memory = display(owner) + "/" +
+                          std::string(access.memory.getSymName());
+        landing.ruleAccesses = collected;
+        landing.rule = rule.op.getOperation();
+        landing.access = &access;
+        std::string port = landing.memory + (access.write ? " write" : " read");
+        if (!access.write)
+          port += " " + std::to_string(access.port);
+        ports[port].push_back(landing);
+      }
+    }
+
+  // A guard predicate decomposed for complement checks. It is a value of the
+  // owning Module's graph, its negation, or a one-bit value compared with a
+  // constant: for a one-bit subject, two different constants exhaust it, so
+  // the two comparisons are complementary.
+  struct GuardTerm {
+    Value value;
+    bool negated = false;
+    Value compared;
+    uint64_t constant = 0;
+    bool comparison = false;
+  };
+  auto normalized = [&](Value value) -> GuardTerm {
+    // The same subject in two Rules of one instance: a capture, or a state
+    // read, resolves to the one value of the owning Module's graph.
+    auto unbound = [&](Value candidate) -> Value {
+      while (true) {
+        if (auto argument = dyn_cast<BlockArgument>(candidate)) {
+          auto owner = dyn_cast<gfir::RuleOp>(
+              argument.getOwner()->getParentOp());
+          if (!owner || argument.getArgNumber() >= owner.getCaptures().size())
+            return candidate;
+          candidate = owner.getCaptures()[argument.getArgNumber()];
+          continue;
+        }
+        auto read = dyn_cast_or_null<gfir::ReadOp>(candidate.getDefiningOp());
+        if (!read)
+          return candidate;
+        candidate = read.getState();
+      }
+    };
+    value = unbound(value);
+    GuardTerm result;
+    if (auto unary = value.getDefiningOp<ac::BitsUnaryOp>())
+      if (unary.getOpcode() == "not") {
+        result.value = unbound(unary.getInput());
+        result.negated = true;
+        return result;
+      }
+    auto compare = dyn_cast_or_null<ac::BitsCompareOp>(value.getDefiningOp());
+    if (!compare || compare.getPredicate() != "eq")
+      return result;
+    Value subject = unbound(compare.getLhs());
+    // The width comes from the compared value; the subject itself may
+    // resolve to a state handle whose type is not Bits.
+    Type subjectType = compare.getLhs().getType();
+    Value literal = compare.getRhs();
+    uint64_t low = 0;
+    if (auto extract = dyn_cast_or_null<ac::BitsExtractOp>(
+            literal.getDefiningOp())) {
+      auto position = unsignedInteger(extract.getLow(), compare);
+      if (failed(position))
+        return result;
+      low = *position;
+      literal = extract.getInput();
+    }
+    auto bits = dyn_cast<ac::BitsType>(subjectType);
+    auto constant =
+        dyn_cast_or_null<ac::BitsConstantOp>(literal.getDefiningOp());
+    if (!bits || !constant)
+      return result;
+    auto subjectWidth = width(bits, compare);
+    auto number = integer(constant.getValue(), compare);
+    if (failed(subjectWidth) || *subjectWidth != 1 || failed(number))
+      return result;
+    result.compared = subject;
+    result.comparison = true;
+    result.constant = number->lshr(low).getZExtValue() & 1;
+    return result;
+  };
+  auto complementary = [](const GuardTerm &left, const GuardTerm &right) {
+    if (left.comparison && right.comparison)
+      return left.compared == right.compared &&
+             left.constant != right.constant;
+    return left.value == right.value && left.negated != right.negated;
+  };
+  auto describe = [](const PortAccess &access) -> std::string {
+    return access.write ? std::string("write port")
+                        : "read port " + std::to_string(access.port);
+  };
+  // The Rule an access belongs to, and the Methods it comes through.
+  auto origin = [&](const Landing &landing) -> std::string {
+    std::string text =
+        "Rule '" + cast<gfir::RuleOp>(landing.rule).getSymName().str() +
+        "' of instance '" + landing.instance + "'";
+    if (!landing.access->via.empty())
+      text += " through '" + llvm::join(landing.access->via, "'.'") + "'";
+    return text;
+  };
+  for (auto &[port, landings] : ports)
+    for (auto first = landings.begin(); first != landings.end(); ++first) {
+      if (first->access->trip > 1)
+        return first->access->entry->emitOpError()
+               << "memory '" << first->memory << "': its "
+               << describe(*first->access) << " is used inside a loop of "
+               << first->access->trip << " iterations in " << origin(*first);
+      for (auto second = std::next(first); second != landings.end(); ++second) {
+        bool exclusive = false;
+        if (first->instance == second->instance &&
+            first->rule == second->rule) {
+          // The same Rule evaluation: different arms of one branch.
+          for (auto [x, y] :
+               llvm::zip(first->access->arms, second->access->arms))
+            if (x != y) {
+              exclusive = true;
+              break;
+            }
+        } else if (first->instance == second->instance) {
+          // Two Rules of one instance: guards that negate each other.
+          for (Value left : first->ruleAccesses->guards)
+            for (Value right : second->ruleAccesses->guards) {
+              auto lt = normalized(left);
+              auto rt = normalized(right);
+              if (complementary(lt, rt))
+                exclusive = true;
+            }
+        }
+        if (!exclusive)
+          return second->access->entry->emitOpError()
+                 << "memory '" << second->memory << "': its "
+                 << describe(*second->access)
+                 << " may be used twice in one step, here in "
+                 << origin(*second) << " and at "
+                 << first->access->entry->getLoc() << " in "
+                 << origin(*first);
+      }
+    }
+  return success();
 }
 
 // A fixed-range loop carries its locals as mutable variables. Each iteration
