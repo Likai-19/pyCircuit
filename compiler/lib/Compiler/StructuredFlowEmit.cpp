@@ -79,13 +79,44 @@ struct RuleFacts {
   SmallVector<std::string> transactionCells;
 };
 
+// True when a value is a pure view of the Module's own state and inputs:
+// along its operands stand only state reads, combinational operations and
+// the Module's inputs, never a call, a Rule result or a branch.
+static bool isModuleView(Value value) {
+  DenseSet<Operation *> visited;
+  SmallVector<Value> work{value};
+  while (!work.empty()) {
+    Operation *op = work.pop_back_val().getDefiningOp();
+    // A block argument is a Module input; a state read stops at its cell.
+    if (!op || isa<gfir::ReadOp>(op))
+      continue;
+    if (!ac::detail::isCombinationalHardwareOperation(op))
+      return false;
+    if (visited.insert(op).second)
+      llvm::append_range(work, op->getOperands());
+  }
+  return true;
+}
+
 struct MethodFacts {
   gfir::MethodOp op;
   std::string function;
   SmallVector<StateFacts *> touched;
   SmallVector<gfir::EffectOp> observations;
   SmallVector<uint64_t> observationOffsets;
+  // Captures that are pure views of this Module's own state and inputs.
+  // They reach the Method as trailing parameters, each computed by an
+  // accessor of the Module when the caller invokes it.
+  SmallVector<Value> views;
 };
+
+// The call of the accessor of a Method's view, named after the Method.
+static std::string viewAccessor(const MethodFacts &method, size_t index) {
+  return "pyc_view_" +
+         StringRef(method.function).drop_front(StringRef("pyc_method_").size())
+             .str() +
+         "_" + std::to_string(index) + "()";
+}
 
 struct DefinitionFacts {
   gfir::ModuleOp op;
@@ -94,7 +125,7 @@ struct DefinitionFacts {
   SmallVector<std::string> outputMembers, outputTypes;
   SmallVector<StateFacts> states;
   SmallVector<RuleFacts, 0> rules;
-  SmallVector<MethodFacts> methods;
+  SmallVector<MethodFacts, 0> methods;
   SmallVector<ChildFacts> children;
   SmallVector<QueueFacts> queues;
   DenseMap<Operation *, unsigned> queueIndices;
@@ -146,6 +177,12 @@ public:
       auto input = definition.inputExpressions.find(capture);
       if (input != definition.inputExpressions.end())
         expressions_[argument] = input->second;
+      // A pure view arrives as its trailing parameter.
+      if (llvm::is_contained(method.views, capture))
+        expressions_[argument] =
+            "pyc_view_" + std::to_string(
+                             llvm::find(method.views, capture) -
+                             method.views.begin());
     }
   }
 
@@ -170,6 +207,9 @@ public:
 
   LogicalResult emit();
   FailureOr<std::string> value(Value value);
+  // Set for an accessor of a Module: state reads follow the transaction that
+  // is current in the Module, like a Rule's or a Method's would.
+  bool transactional = false;
 
 private:
   LogicalResult materialize(Operation *op);
@@ -464,7 +504,7 @@ FailureOr<StateFacts *> BodyEmitter::state(Value handle) {
 }
 
 FailureOr<std::string> BodyEmitter::stateValue(StateFacts *state) {
-  if (!rule && !method)
+  if (!rule && !method && !transactional)
     return state->member + ".q";
   return "(" + state->member + ".open ? " + state->member + ".cand : " +
          state->member + ".q)";
@@ -912,6 +952,10 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
       expressions_[output] = name;
       arguments.push_back(name);
     }
+    // Each view of the callee is computed by its accessor on the receiver
+    // at the call, in the transaction that is current there.
+    for (size_t index = 0; index < callee.views.size(); ++index)
+      arguments.push_back(receiver + viewAccessor(callee, index));
     out << "    if (!" << receiver << callee.function << "(";
     llvm::interleaveComma(arguments, out);
     out << ")) return false;\n";
@@ -1765,8 +1809,15 @@ LogicalResult StructuredEmitter::prepare() {
             isa_and_nonnull<ac::BitsConstantOp, ac::BitsConstant4Op>(
                 capture.getDefiningOp()))
           continue;
+        // A pure view of this Module's state and inputs travels as a
+        // parameter, so a guarded Method may guard on a derived value.
+        if (isModuleView(capture)) {
+          method.views.push_back(capture);
+          continue;
+        }
         return method.op.emitOpError()
-               << "method captures currently support module inputs and literals";
+               << "method captures module inputs, literals and pure views "
+                  "of this Module only";
       }
       for (Operation &op : method.op.getBody().front()) {
         if (auto write = dyn_cast<gfir::WriteOp>(op)) {
@@ -2095,6 +2146,16 @@ LogicalResult StructuredEmitter::emitMethod(DefinitionFacts &definition,
     first = false;
     out << *resultType << " &pyc_output_" << index;
   }
+  // The views follow the explicit arguments and the results.
+  for (auto [index, view] : llvm::enumerate(method.views)) {
+    auto viewType = type(view.getType(), method.op);
+    if (failed(viewType))
+      return failure();
+    if (!first)
+      out << ", ";
+    first = false;
+    out << "const " << *viewType << " &pyc_view_" << index;
+  }
   out << ") {\n";
   for (unsigned index = 0; index < method.op.getFunctionType().getNumResults();
        ++index)
@@ -2394,6 +2455,23 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
   for (MethodFacts &method : definition.methods)
     if (failed(emitMethod(definition, method, out)))
       return failure();
+  // One accessor per view of a Method: the value the view names, read in
+  // the transaction that is current in this Module.
+  for (MethodFacts &method : definition.methods)
+    for (auto [index, view] : llvm::enumerate(method.views)) {
+      auto viewType = type(view.getType(), method.op);
+      if (failed(viewType))
+        return failure();
+      out << "  " << *viewType << " " << viewAccessor(method, index)
+          << " {\n";
+      BodyEmitter emitter(*this, definition, out);
+      emitter.transactional = true;
+      auto expression = emitter.value(view);
+      if (failed(expression))
+        return failure();
+      out << "    return " << *expression << ";\n"
+          << "  }\n";
+    }
   // Child instance handles stay public: a parent's transaction cells reach
   // through them, like the public cell accessors.
   for (ChildFacts &child : definition.children)
