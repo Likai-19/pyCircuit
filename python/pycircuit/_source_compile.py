@@ -27,6 +27,7 @@ import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from ._native_verify import _native_failure_detail
 from ._publication import (
     _publication_lock_set,
     _publication_owner_source_unit,
@@ -268,7 +269,7 @@ def _compile_source_unit(
                 command, text=True, capture_output=True, check=False
             )
             if completed.returncode != 0:
-                detail = completed.stderr.strip() or completed.stdout.strip()
+                detail = _native_failure_detail(completed)
                 raise _PublicationError(
                     f"native source compiler rejected the source: {detail}"
                 )
@@ -293,7 +294,9 @@ def _compile_source_unit(
 
             body_text = body_path.read_text(encoding="utf-8")
             interface_text = interface_path.read_text(encoding="utf-8")
-            depfile_text = _depfile_text(destination / f"{stem}.{extension}", prerequisites)
+            depfile_text = _depfile_text(
+                destination / f"{stem}.{extension}", prerequisites
+            )
             receipt_text = _receipt_text(
                 package=package, source_path=relative, stem=stem, ir=ir
             )

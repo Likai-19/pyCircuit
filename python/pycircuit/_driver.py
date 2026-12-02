@@ -193,8 +193,12 @@ def _validate_structured_program(path: Path, owner: Mapping[str, object]) -> Non
 
 
 def _link_structured(
-    units: Sequence[str | Path], *, top: str, output: str | Path,
-    reset_semantics: str, replace: bool,
+    units: Sequence[str | Path],
+    *,
+    top: str,
+    output: str | Path,
+    reset_semantics: str,
+    replace: bool,
     filesystem: _PublicationFileSystem | None,
 ) -> _PublicationResult:
     """Publish one closed SAC unit set as a native Structured GFIR directory."""
@@ -261,16 +265,23 @@ def _link_structured(
                 command, text=True, capture_output=True, check=False
             )
             if completed.returncode != 0:
-                detail = completed.stderr.strip() or completed.stdout.strip()
-                raise _DriverError(f"native structured link rejected the unit set: {detail}")
-            if not (program / "design.gfir.mlir").is_file() or not (
-                program / "gfir.json"
-            ).is_file():
-                raise _DriverError("native structured link produced no complete package")
+                detail = _native_verify._native_failure_detail(completed)
+                raise _DriverError(
+                    f"native structured link rejected the unit set: {detail}"
+                )
+            if (
+                not (program / "design.gfir.mlir").is_file()
+                or not (program / "gfir.json").is_file()
+            ):
+                raise _DriverError(
+                    "native structured link produced no complete package"
+                )
             owner = _native_verify.verify_structured_program_owner(program)
 
             def build(stage: Path) -> None:
-                shutil.copyfile(program / "design.gfir.mlir", stage / "design.gfir.mlir")
+                shutil.copyfile(
+                    program / "design.gfir.mlir", stage / "design.gfir.mlir"
+                )
                 shutil.copyfile(program / "gfir.json", stage / "gfir.json")
 
             return _publish_directory(
@@ -480,7 +491,7 @@ def link_command(
                 command, text=True, capture_output=True, check=False
             )
             if completed.returncode != 0:
-                detail = completed.stderr.strip() or completed.stdout.strip()
+                detail = _native_verify._native_failure_detail(completed)
                 raise _DriverError(f"native link rejected the unit set: {detail}")
             if not report.is_file() or (target == "final" and not program.is_file()):
                 raise _DriverError("native link produced no program or owner report")

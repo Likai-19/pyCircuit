@@ -12,6 +12,7 @@ from pathlib import Path
 from ._driver import _DriverError, _validate_published_program
 from ._generated_bundle import _execution_metadata, _relative_file_path
 from ._native_verify import (
+    _native_failure_detail,
     native_helper,
     verify_program_owner,
     verify_structured_program_owner,
@@ -21,9 +22,9 @@ from ._publication import (
     _paths_for,
     _publication_lock_set,
     _publication_owner_generated,
+    _PublicationError,
     _PublicationInput,
     _PublicationOutput,
-    _PublicationError,
     _publish_directory,
     _read_journal,
     _require_initialized_control,
@@ -123,10 +124,10 @@ target_link_libraries(pycircuit_modules PUBLIC pycircuit::"""
         # reaches every target that links the model, the bridge included.
         # PYCIRCUIT_NATIVE_TUNE=OFF in the environment turns it off.
         text += (
-            "option(PYCIRCUIT_NATIVE_TUNE \"Compile the model for the CPU it is built on\" ON)\n"
+            'option(PYCIRCUIT_NATIVE_TUNE "Compile the model for the CPU it is built on" ON)\n'
             "if(PYCIRCUIT_NATIVE_TUNE)\n"
             "  include(CheckCXXCompilerFlag)\n"
-            "  check_cxx_compiler_flag(\"-march=native\" PYCIRCUIT_HAS_MARCH_NATIVE)\n"
+            '  check_cxx_compiler_flag("-march=native" PYCIRCUIT_HAS_MARCH_NATIVE)\n'
             "  if(PYCIRCUIT_HAS_MARCH_NATIVE)\n"
             "    target_compile_options(pycircuit_modules PUBLIC -march=native)\n"
             "  endif()\n"
@@ -299,9 +300,7 @@ def emit_command(
         _require_initialized_control(_paths_for(destination, fs), fs)
     helper = native_helper("emit")
     if input_stage == "gfir":
-        return _emit_flow_from_gfir(
-            source, destination, replace=replace, filesystem=fs
-        )
+        return _emit_flow_from_gfir(source, destination, replace=replace, filesystem=fs)
     if target == "flow":
         return _emit_flow_from_anchor(
             source, destination, replace=replace, filesystem=fs
@@ -350,7 +349,7 @@ def emit_command(
                     check=False,
                 )
                 if emitted.returncode:
-                    detail = " ".join((emitted.stderr or emitted.stdout).split())
+                    detail = _native_failure_detail(emitted, fold=True)
                     raise _DriverError(f"native emit rejected final design: {detail}")
                 payload = json.loads(emitted.stdout)
                 files, receipt = _target_files(payload, target)
@@ -438,7 +437,7 @@ def _emit_flow_from_gfir(
                 check=False,
             )
             if emitted.returncode:
-                detail = " ".join((emitted.stderr or emitted.stdout).split())
+                detail = _native_failure_detail(emitted, fold=True)
                 raise _DriverError(f"native emit rejected Structured GFIR: {detail}")
             payload = json.loads(emitted.stdout)
             if (
@@ -532,7 +531,7 @@ def _emit_flow_from_anchor(
                 check=False,
             )
             if emitted.returncode:
-                detail = " ".join((emitted.stderr or emitted.stdout).split())
+                detail = _native_failure_detail(emitted, fold=True)
                 raise _DriverError(f"native emit rejected the routed anchor: {detail}")
             payload = json.loads(emitted.stdout)
             if (
