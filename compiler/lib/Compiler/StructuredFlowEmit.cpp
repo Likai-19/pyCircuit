@@ -21,6 +21,7 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -145,12 +146,27 @@ struct DefinitionFacts {
   // the recursive total over its child instances.
   uint64_t ownObservations = 0;
   uint64_t totalObservations = 0;
+  // Set when every output of the Module is one field of a single helper
+  // call's result: that result is then the Module's output storage, and
+  // outputFieldOf names the field of each output in it.
+  Operation *outputCall = nullptr;
+  SmallVector<std::string> outputFieldOf;
 };
+
+// Where a Module's output lives: its own member, or a field of the result
+// storage that the Module's helper writes.
+static std::string outputAccess(const DefinitionFacts &definition,
+                                unsigned index) {
+  return definition.outputCall
+             ? "pyc_outputs." + definition.outputFieldOf[index]
+             : definition.outputMembers[index];
+}
 
 class StructuredEmitter;
 
-// Materialize one ordered rule body. SSA values become const locals on first
-// use; guards and effects remain statements in their original program order.
+// Materialize one ordered rule body. SSA values become locals on first use,
+// or aliases of a field of a value that lives in storage of its own; guards
+// and effects remain statements in their original program order.
 class BodyEmitter {
 public:
   BodyEmitter(StructuredEmitter &emitter, DefinitionFacts &definition,
@@ -217,11 +233,26 @@ public:
 
   LogicalResult emit();
   FailureOr<std::string> value(Value value);
+  // Store `value` into `destination`. A field update whose only reader is
+  // this store lands in the destination itself: the base is stored, then
+  // its field is written there, instead of building a temporary.
+  LogicalResult store(StringRef destination, Value value);
   // Set for an accessor of a Module: state reads follow the transaction that
   // is current in the Module, like a Rule's or a Method's would.
   bool transactional = false;
 
 private:
+  // True for a field update that exactly one return, yield or step reads:
+  // the store of that value rewrites its destination, so the update is left
+  // to that store instead of being materialized as a temporary.
+  bool deferredUpdate(Operation &op) const {
+    if (op.getNumResults() != 1 ||
+        !isa<gfir::StructSetOp, gfir::TableSetOp>(&op) ||
+        !op.getResult(0).hasOneUse())
+      return false;
+    return isa<func::ReturnOp, gfir::YieldOp, gfir::StepOp>(
+        *op.getResult(0).getUsers().begin());
+  }
   LogicalResult materialize(Operation *op);
   LogicalResult emitValue(Operation *op);
   LogicalResult emitRead(gfir::ReadOp read);
@@ -564,6 +595,51 @@ FailureOr<std::string> BodyEmitter::lvalue(Value value, Operation *site) {
   return name;
 }
 
+LogicalResult BodyEmitter::store(StringRef destination, Value result) {
+  Operation *producer = result.getDefiningOp();
+  Value base, replacement;
+  if (auto set = dyn_cast_or_null<gfir::StructSetOp>(producer)) {
+    base = set.getRecord();
+    replacement = set.getValue();
+  } else if (auto set = dyn_cast_or_null<gfir::TableSetOp>(producer)) {
+    base = set.getTable();
+    replacement = set.getValue();
+  }
+  if (!base || done_.contains(producer) || !result.hasOneUse()) {
+    auto expression = BodyEmitter::value(result);
+    if (failed(expression))
+      return failure();
+    out << "    " << destination << " = " << *expression << ";\n";
+    return success();
+  }
+  // The update's own inputs are read before the destination is written.
+  auto updated = value(replacement);
+  if (failed(updated))
+    return failure();
+  std::string path = destination.str();
+  if (auto set = dyn_cast<gfir::StructSetOp>(producer)) {
+    for (Attribute raw : set.getFields()) {
+      auto field = legal(cast<StringAttr>(raw).getValue(), producer);
+      if (failed(field))
+        return failure();
+      path += "." + *field;
+    }
+  } else {
+    for (Value index : cast<gfir::TableSetOp>(producer).getIndices()) {
+      auto subscript = value(index);
+      if (failed(subscript))
+        return failure();
+      path += "[(" + *subscript + ").value()]";
+    }
+  }
+  if (failed(store(destination, base)))
+    return failure();
+  out << "    " << path << " = " << *updated << ";\n";
+  done_.insert(producer);
+  expressions_[result] = path;
+  return success();
+}
+
 std::optional<std::string> BodyEmitter::ownedVariable(Value record) {
   // A value with exactly one reader, this update, lives in a variable that
   // nothing else observes. It must also be rebuilt on every pass of any
@@ -806,12 +882,18 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
         return failure();
       arguments.push_back(*expression);
     }
-    for (Value output : call.getResults()) {
-      auto outputType = emitter.type(output.getType(), call);
-      if (failed(outputType))
-        return failure();
-      arguments.push_back(declareVariable(output, *outputType));
-    }
+    if (op == definition.outputCall) {
+      // This result is the Module's output storage: write it in place.
+      expressions_[call.getResult(0)] = "pyc_outputs";
+      addressable_.insert(call.getResult(0));
+      arguments.push_back("pyc_outputs");
+    } else
+      for (Value output : call.getResults()) {
+        auto outputType = emitter.type(output.getType(), call);
+        if (failed(outputType))
+          return failure();
+        arguments.push_back(declareVariable(output, *outputType));
+      }
     out << "    " << *name << "(";
     llvm::interleaveComma(arguments, out);
     out << ");\n";
@@ -851,7 +933,7 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
       return call.emitOpError() << "module evaluation input count mismatch";
     out << "    " << child.member << "->Work();\n";
     for (auto [index, output] : llvm::enumerate(call.getOutputs())) {
-      define(output, child.member + "->" + callee.outputMembers[index]);
+      define(output, child.member + "->" + outputAccess(callee, index));
       addressable_.insert(output);
     }
     return success();
@@ -1290,7 +1372,14 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
     auto field = legal(get.getField(), get);
     if (failed(record) || failed(type) || failed(field))
       return failure();
-    define(get.getResult(), *type, "(" + *record + ")." + *field);
+    // A field of a value that lives in storage of its own is read through
+    // that storage: no copy of a whole sub-struct. A value whose expression
+    // is a literal or a function result keeps its snapshot variable.
+    if (addressable_.contains(get.getValue()))
+      define(get.getResult(), "(" + *record + ")." + *field);
+    else
+      define(get.getResult(), *type, "(" + *record + ")." + *field);
+    addressable_.insert(get.getResult());
     return success();
   }
   if (auto set = dyn_cast<gfir::StructSetOp>(op)) {
@@ -1461,13 +1550,9 @@ LogicalResult BodyEmitter::emitIf(gfir::IfOp branch) {
   auto emitArm = [&](Region &region) -> LogicalResult {
     for (Operation &op : region.front()) {
       if (auto yield = dyn_cast<gfir::YieldOp>(op)) {
-        for (auto [index, result] : llvm::enumerate(yield.getValues())) {
-          auto expression = value(result);
-          if (failed(expression))
+        for (auto [index, result] : llvm::enumerate(yield.getValues()))
+          if (failed(store(expressions_.at(branch.getResult(index)), result)))
             return failure();
-          out << "    " << expressions_.lookup(branch.getResult(index)) << " = "
-              << *expression << ";\n";
-        }
         continue;
       }
       if (auto write = dyn_cast<gfir::WriteOp>(op)) {
@@ -1487,6 +1572,8 @@ LogicalResult BodyEmitter::emitIf(gfir::IfOp branch) {
         out << "    if (!(" << *condition << ").toBool()) return false;\n";
         continue;
       }
+      if (deferredUpdate(op))
+        continue;
       if (op.getNumResults() != 0 ||
           isa<gfir::CallOp, func::CallOp, gfir::IfOp, gfir::LoopOp>(op)) {
         if (failed(materialize(&op)))
@@ -1688,14 +1775,13 @@ LogicalResult BodyEmitter::emit() {
   if (helper) {
     for (Operation &op : helper.getBody().front()) {
       if (auto returned = dyn_cast<func::ReturnOp>(op)) {
-        for (auto [index, result] : llvm::enumerate(returned.getOperands())) {
-          auto expression = value(result);
-          if (failed(expression))
+        for (auto [index, result] : llvm::enumerate(returned.getOperands()))
+          if (failed(store("pyc_output_" + std::to_string(index), result)))
             return failure();
-          out << "    pyc_output_" << index << " = " << *expression << ";\n";
-        }
         continue;
       }
+      if (deferredUpdate(op))
+        continue;
       if (op.getNumResults() != 0 || isa<func::CallOp>(op)) {
         if (failed(materialize(&op)))
           return failure();
@@ -1728,6 +1814,8 @@ LogicalResult BodyEmitter::emit() {
         continue;
       if (feedsOnlyInitials(&op))
         continue;
+      if (deferredUpdate(op))
+        continue;
       if (op.getNumResults() != 0 || isa<gfir::CallOp, func::CallOp>(op)) {
         if (failed(materialize(&op)))
           return failure();
@@ -1741,15 +1829,11 @@ LogicalResult BodyEmitter::emit() {
                             : method->op.getBody().front();
   for (Operation &op : orderedBody) {
     if (auto yield = dyn_cast<gfir::YieldOp>(op)) {
-      for (auto [index, result] : llvm::enumerate(yield.getValues())) {
-        auto expression = value(result);
-        if (failed(expression))
+      for (auto [index, result] : llvm::enumerate(yield.getValues()))
+        if (failed(store(rule ? rule->function + "_result_" + std::to_string(index)
+                             : "pyc_output_" + std::to_string(index),
+                         result)))
           return failure();
-        out << "    "
-            << (rule ? rule->function + "_result_" + std::to_string(index)
-                     : "pyc_output_" + std::to_string(index))
-            << " = " << *expression << ";\n";
-      }
       continue;
     }
     if (auto write = dyn_cast<gfir::WriteOp>(op)) {
@@ -1769,6 +1853,8 @@ LogicalResult BodyEmitter::emit() {
       out << "    if (!(" << *predicate << ").toBool()) return false;\n";
       continue;
     }
+    if (deferredUpdate(op))
+      continue;
     if (op.getNumResults() != 0 ||
         isa<gfir::CallOp, func::CallOp, gfir::IfOp, gfir::LoopOp>(op)) {
       if (failed(materialize(&op)))
@@ -1824,6 +1910,43 @@ LogicalResult StructuredEmitter::prepare() {
         return failure();
       facts.outputMembers.push_back(*member);
       facts.outputTypes.push_back(*outputType);
+    }
+    // A Module whose every output is one field of one helper call's result
+    // keeps that result as its output storage: the helper writes the
+    // outputs where the parent reads them.
+    if (auto yield = dyn_cast<gfir::YieldOp>(
+            module.getBody().front().getTerminator())) {
+      Operation *call = nullptr;
+      bool shaped = !yield.getValues().empty();
+      SmallVector<Operation *> gets;
+      SmallVector<std::string> fields;
+      for (Value value : yield.getValues()) {
+        auto get = value.getDefiningOp<ac::StructGetOp>();
+        Operation *producer = get ? get.getValue().getDefiningOp() : nullptr;
+        if (!get || !value.hasOneUse() || !producer ||
+            !isa<func::CallOp>(producer) || producer->getNumResults() != 1 ||
+            !isa<ac::StructType>(producer->getResult(0).getType()) ||
+            (call && call != producer)) {
+          shaped = false;
+          break;
+        }
+        auto field = legal(get.getField(), get.getOperation());
+        if (failed(field))
+          return failure();
+        call = producer;
+        gets.push_back(get);
+        fields.push_back(*field);
+      }
+      if (shaped)
+        for (Operation *user : call->getResult(0).getUsers())
+          if (!llvm::is_contained(gets, user)) {
+            shaped = false;
+            break;
+          }
+      if (shaped) {
+        facts.outputCall = call;
+        facts.outputFieldOf = std::move(fields);
+      }
     }
     definitionIndices_[module] = definitions_.size();
     for (Operation &op : module.getBody().front()) {
@@ -1883,6 +2006,10 @@ LogicalResult StructuredEmitter::prepare() {
     // after the evaluation that bound it; both keep copies.
     facts.borrowedInputs =
         module != program.definitions[program.rootIndex] && facts.methods.empty();
+    // A Method's accessor may evaluate the call again, so only a Module
+    // without Methods keeps its outputs in that call's result.
+    if (!facts.methods.empty())
+      facts.outputCall = nullptr;
     if (facts.borrowedInputs)
       for (auto &entry : facts.inputExpressions)
         entry.second = "*" + entry.second;
@@ -2160,13 +2287,11 @@ LogicalResult BodyEmitter::emitLoop(gfir::LoopOp loop) {
   }
   for (Operation &op : body) {
     if (auto step = dyn_cast<gfir::StepOp>(op)) {
-      SmallVector<std::string> next;
-      for (Value carriedValue : step.getValues()) {
-        auto expression = BodyEmitter::value(carriedValue);
-        if (failed(expression))
+      // Each carried value is stored as soon as it is read; none of them
+      // reads the variables they are stored into.
+      for (auto [index, carriedValue] : llvm::enumerate(step.getValues()))
+        if (failed(store(variables[index], carriedValue)))
           return failure();
-        next.push_back(*expression);
-      }
       if (Value stop = step.getBreakIf()) {
         auto expression = BodyEmitter::value(stop);
         if (failed(expression))
@@ -2174,8 +2299,6 @@ LogicalResult BodyEmitter::emitLoop(gfir::LoopOp loop) {
         out << "      " << natural << " = !((" << *expression
             << ").toBool());\n";
       }
-      for (unsigned index = 0; index < carried; ++index)
-        out << "      " << variables[index] << " = " << next[index] << ";\n";
       if (step.getBreakIf())
         out << "      if (!" << natural << ") break;\n";
       continue;
@@ -2194,14 +2317,16 @@ LogicalResult BodyEmitter::emitLoop(gfir::LoopOp loop) {
       auto condition = value(guard.getPredicate());
       if (failed(condition))
         return failure();
-      out << "      if (!(" << *condition << ").toBool()) return false;\n";
-      continue;
-    }
-    if (op.getNumResults() != 0 ||
-        isa<gfir::CallOp, func::CallOp, gfir::IfOp, gfir::LoopOp>(op)) {
-      if (failed(materialize(&op)))
-        return failure();
-      continue;
+        out << "      if (!(" << *condition << ").toBool()) return false;\n";
+        continue;
+      }
+      if (deferredUpdate(op))
+        continue;
+      if (op.getNumResults() != 0 ||
+          isa<gfir::CallOp, func::CallOp, gfir::IfOp, gfir::LoopOp>(op)) {
+        if (failed(materialize(&op)))
+          return failure();
+        continue;
     }
     return op.emitOpError() << "loop statement is not supported by structured "
                                "flow";
@@ -2344,9 +2469,17 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
     else
       out << "  " << type << ' ' << member << "{};\n";
   }
-  for (auto [type, member] :
-       llvm::zip(definition.outputTypes, definition.outputMembers))
-    out << "  " << type << ' ' << member << "{};\n";
+  if (definition.outputCall) {
+    // The outputs are the fields of the stored result of one helper call.
+    auto storage = type(definition.outputCall->getResult(0).getType(),
+                        definition.outputCall);
+    if (failed(storage))
+      return failure();
+    out << "  " << *storage << " pyc_outputs{};\n";
+  } else
+    for (auto [type, member] :
+         llvm::zip(definition.outputTypes, definition.outputMembers))
+      out << "  " << type << ' ' << member << "{};\n";
   // A fixed-point execution root has no physical clock or reset ports. The
   // host drives one reset bit per step instead, and the commit edge of every
   // state in the root closure honours it.
@@ -2538,12 +2671,23 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
   auto yield = dyn_cast<gfir::YieldOp>(module.getBody().front().getTerminator());
   if (!yield)
     return module.emitOpError() << "module requires a gfir.yield terminator";
+  // A stored result already holds the outputs that are its fields.
+  const auto bare = [](std::string text) {
+    text.erase(std::remove(text.begin(), text.end(), '('), text.end());
+    text.erase(std::remove(text.begin(), text.end(), ')'), text.end());
+    return text;
+  };
   for (auto [index, result] : llvm::enumerate(yield.getValues())) {
-    auto expression = graph.value(result);
-    if (failed(expression))
+    const std::string access = outputAccess(definition, index);
+    if (definition.outputCall) {
+      auto expression = graph.value(result);
+      if (failed(expression))
+        return failure();
+      if (bare(*expression) == access)
+        continue;
+    }
+    if (failed(graph.store(access, result)))
       return failure();
-    out << "    " << definition.outputMembers[index] << " = " << *expression
-        << ";\n";
   }
   // A child with autonomous Rules still needs Work even when its outputs are
   // not read through a module-evaluation call. Avoid double-running children
@@ -2766,8 +2910,7 @@ LogicalResult StructuredEmitter::emitHelper(func::FuncOp helper,
     return success();
   }
   out << ") {\n";
-  for (unsigned index = 0; index < helper.getFunctionType().getNumResults(); ++index)
-    out << "  pyc_output_" << index << " = {};\n";
+  // The body's single return stores every result, so none is zeroed first.
   BodyEmitter body(*this, context, helper, out);
   if (failed(body.emit()))
     return failure();
@@ -3019,9 +3162,11 @@ LogicalResult StructuredEmitter::emitDut(DefinitionFacts &root,
     out << "    root_->pyc_reset = inputs." << resetWire << ";\n"
         << "    root_->pyc_propagate_reset();\n";
   out << "  }\n  Outputs sample() const { return {";
-  llvm::interleaveComma(root.outputMembers, out, [&](StringRef member) {
-    out << "root_->" << member;
-  });
+  for (unsigned index = 0; index < root.outputMembers.size(); ++index) {
+    if (index)
+      out << ", ";
+    out << "root_->" << outputAccess(root, index);
+  }
   out << "}; }\n";
   if (program.fixedPoint)
     out << "  const auto &committed_state() const {\n"
