@@ -24,6 +24,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -228,6 +229,13 @@ private:
   SmallVector<uint64_t> &observationOffsets();
   void define(Value result, StringRef expression);
   void define(Value result, StringRef type, StringRef expression);
+  // Declare `result` in a writable variable of this body, copy-initialized
+  // from `initializer` when one is given.
+  std::string declareVariable(Value result, StringRef type,
+                              StringRef initializer = {});
+  // The variable that an update of `record` may rewrite in place, or empty
+  // when the update needs a copy of its own.
+  std::optional<std::string> ownedVariable(Value record);
 
   StructuredEmitter &emitter;
   DefinitionFacts &definition;
@@ -239,6 +247,11 @@ private:
   DenseMap<Value, std::string> expressions_;
   // Values declared ahead and assigned at first use.
   DenseMap<Value, std::function<LogicalResult()>> pending_;
+  // Values that live in a writable variable of this body, and the loop depth
+  // at which each was declared.
+  DenseSet<Value> locals_;
+  DenseMap<Value, unsigned> depth_;
+  unsigned loopDepth_ = 0;
   DenseSet<Operation *> done_;
   DenseSet<Operation *> active_;
   unsigned next_ = 0;
@@ -495,10 +508,41 @@ void BodyEmitter::define(Value result, StringRef expression) {
 }
 
 void BodyEmitter::define(Value result, StringRef type, StringRef expression) {
+  // An aggregate stays writable: a later field update that nothing else
+  // reads rewrites this variable instead of copying the whole value.
+  if (isa<ac::StructType, ac::TableType>(result.getType())) {
+    declareVariable(result, type, expression);
+    return;
+  }
   const std::string name = "pyc_v" + std::to_string(next_++);
   out << "    [[maybe_unused]] const " << type << ' ' << name << " = "
       << expression << ";\n";
   expressions_[result] = name;
+}
+
+std::string BodyEmitter::declareVariable(Value result, StringRef type,
+                                         StringRef initializer) {
+  const std::string name = "pyc_v" + std::to_string(next_++);
+  out << "    " << type << ' ' << name
+      << (initializer.empty() ? "{}" : " = " + initializer.str()) << ";\n";
+  expressions_[result] = name;
+  locals_.insert(result);
+  depth_[result] = loopDepth_;
+  return name;
+}
+
+std::optional<std::string> BodyEmitter::ownedVariable(Value record) {
+  // A value with exactly one reader, this update, lives in a variable that
+  // nothing else observes. It must also be rebuilt on every pass of any
+  // enclosing loop: a variable from before the loop would keep the field
+  // this update wrote on the previous iteration.
+  if (!locals_.contains(record) || !record.hasOneUse() ||
+      depth_.lookup(record) != loopDepth_)
+    return std::nullopt;
+  auto found = expressions_.find(record);
+  if (found == expressions_.end())
+    return std::nullopt;
+  return found->second;
 }
 
 FailureOr<StateFacts *> BodyEmitter::state(Value handle) {
@@ -733,10 +777,7 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
       auto outputType = emitter.type(output.getType(), call);
       if (failed(outputType))
         return failure();
-      const std::string result = "pyc_v" + std::to_string(next_++);
-      out << "    " << *outputType << ' ' << result << "{};\n";
-      expressions_[output] = result;
-      arguments.push_back(result);
+      arguments.push_back(declareVariable(output, *outputType));
     }
     out << "    " << *name << "(";
     llvm::interleaveComma(arguments, out);
@@ -972,10 +1013,7 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
       auto outputType = emitter.type(output.getType(), call);
       if (failed(outputType))
         return failure();
-      const std::string name = "pyc_v" + std::to_string(next_++);
-      out << "    " << *outputType << ' ' << name << "{};\n";
-      expressions_[output] = name;
-      arguments.push_back(name);
+      arguments.push_back(declareVariable(output, *outputType));
     }
     // Each view of the callee is computed by its accessor on the receiver
     // at the call, in the transaction that is current there.
@@ -1213,8 +1251,11 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
     auto type = resultType();
     if (failed(record) || failed(replacement) || failed(type))
       return failure();
-    const std::string name = "pyc_v" + std::to_string(next_++);
-    out << "    " << *type << ' ' << name << " = " << *record << ";\n";
+    std::string name;
+    if (auto owned = ownedVariable(set.getRecord()))
+      name = *owned;
+    else
+      name = declareVariable(set.getResult(), *type, *record);
     std::string destination = name;
     for (Attribute raw : set.getFields()) {
       auto field = legal(cast<StringAttr>(raw).getValue(), set);
@@ -1224,6 +1265,8 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
     }
     out << "    " << destination << " = " << *replacement << ";\n";
     expressions_[set.getResult()] = name;
+    locals_.insert(set.getResult());
+    depth_[set.getResult()] = loopDepth_;
     return success();
   }
   if (auto create = dyn_cast<ac::TableCreateOp>(op)) {
@@ -1250,10 +1293,8 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
       return failure();
     if (shape->size() != 1)
       return splat.emitOpError() << "structured flow supports rank-one Tables";
-    const std::string name = "pyc_v" + std::to_string(next_++);
-    out << "    " << *type << ' ' << name << "{};\n    " << name
-        << ".fill(" << *input << ");\n";
-    expressions_[splat.getResult()] = name;
+    const std::string name = declareVariable(splat.getResult(), *type);
+    out << "    " << name << ".fill(" << *input << ");\n";
     return success();
   }
   if (auto set = dyn_cast<gfir::TableSetOp>(op)) {
@@ -1262,8 +1303,11 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
     auto type = resultType();
     if (failed(table) || failed(replacement) || failed(type))
       return failure();
-    const std::string name = "pyc_v" + std::to_string(next_++);
-    out << "    " << *type << ' ' << name << " = " << *table << ";\n";
+    std::string name;
+    if (auto owned = ownedVariable(set.getTable()))
+      name = *owned;
+    else
+      name = declareVariable(set.getResult(), *type, *table);
     std::string destination = name;
     for (Value index : set.getIndices()) {
       auto subscript = value(index);
@@ -1273,6 +1317,8 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
     }
     out << "    " << destination << " = " << *replacement << ";\n";
     expressions_[set.getResult()] = name;
+    locals_.insert(set.getResult());
+    depth_[set.getResult()] = loopDepth_;
     return success();
   }
   if (auto get = dyn_cast<ac::TableGetOp>(op)) {
@@ -1362,9 +1408,7 @@ LogicalResult BodyEmitter::emitIf(gfir::IfOp branch) {
     auto resultType = emitter.type(result.getType(), branch);
     if (failed(resultType))
       return failure();
-    const std::string name = "pyc_v" + std::to_string(next_++);
-    out << "    " << *resultType << ' ' << name << "{};\n";
-    expressions_[result] = name;
+    declareVariable(result, *resultType);
   }
   auto emitArm = [&](Region &region) -> LogicalResult {
     for (Operation &op : region.front()) {
@@ -2047,11 +2091,15 @@ LogicalResult BodyEmitter::emitLoop(gfir::LoopOp loop) {
       << "    for (std::int64_t " << ordinal << " = 0; " << ordinal << " < "
       << loop.getTripCount() << "; ++" << ordinal << ") {\n";
   expressions_[body.getArgument(0)] = ordinal;
+  // Everything declared from here on is rebuilt on every iteration.
+  ++loopDepth_;
   for (unsigned index = 0; index < carried; ++index) {
     const std::string entry = "pyc_v" + std::to_string(next_++);
-    out << "      const " << types[index] << ' ' << entry << " = "
+    out << "      " << types[index] << ' ' << entry << " = "
         << variables[index] << ";\n";
     expressions_[body.getArgument(index + 1)] = entry;
+    locals_.insert(body.getArgument(index + 1));
+    depth_[body.getArgument(index + 1)] = loopDepth_;
   }
   for (Operation &op : body) {
     if (auto step = dyn_cast<gfir::StepOp>(op)) {
@@ -2101,6 +2149,7 @@ LogicalResult BodyEmitter::emitLoop(gfir::LoopOp loop) {
     return op.emitOpError() << "loop statement is not supported by structured "
                                "flow";
   }
+  --loopDepth_;
   out << "    }\n";
   for (auto [index, result] : llvm::enumerate(loop.getResults())) {
     auto resultType = emitter.type(result.getType(), loop);
