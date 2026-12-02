@@ -1536,6 +1536,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             llvm::map_to_vector(invocation->getResults(),
                                 [](Value value) { return value; }));
       };
+      // A Call nested in any expression of this body resolves through the
+      // same resolver, for the body and for the nested bodies it lowers.
+      auto restoreResolver = llvm::scope_exit([&] {
+        structuredCallResolver = nullptr;
+      });
+      structuredCallResolver = methodCall;
 
       SmallVector<Value> yielded;
       bool returned = false;

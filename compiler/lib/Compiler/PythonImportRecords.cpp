@@ -1123,6 +1123,13 @@ private:
   const SourceHeaderRegistry &headers;
   const SourceRuleWritesAnalysis &ruleWrites;
   bool structuredSource = false;
+  // Set while a structured ordered body is lowered: a Call nested in any
+  // expression of that body is a Method, queue or memory access, and this
+  // resolver lowers it. Null elsewhere, where Calls keep their ordinary
+  // meaning.
+  std::function<FailureOr<std::optional<SmallVector<Value>>>(
+      const AstNode &, OpBuilder &, llvm::StringMap<Value> &)>
+      structuredCallResolver;
   bool diagnosticFailed = false;
   std::function<InFlightDiagnostic()> error;
   OpBuilder b;
@@ -3457,6 +3464,21 @@ FailureOr<Value> Importer::expression(
     llvm::StringMap<SmallVector<Value>> *captures) {
   if (!captures && activeRule && activeRule->outputs)
     captures = activeRule->outputs;
+  // Inside a structured ordered body, a Call nested in an expression is a
+  // call of that body and resolves through its resolver: one result is the
+  // value, none or several is an error, and an ordinary Call falls through.
+  if (structuredSource && node.kind() == "Call" && activeSourceEffects &&
+      structuredCallResolver) {
+    auto invocation = structuredCallResolver(node, at, values);
+    if (failed(invocation))
+      return failure();
+    if (invocation->has_value()) {
+      if (invocation->value().size() != 1)
+        return mlir::emitError(node.location(b.getContext(), source.path))
+               << "a call nested in an expression requires one result";
+      return invocation->value().front();
+    }
+  }
   // Structured source reads a Rule of the enclosing Module as its result of
   // this cycle, one sac.result per read. Rule bodies and helpers keep the
   // ordinary visibility checks.
