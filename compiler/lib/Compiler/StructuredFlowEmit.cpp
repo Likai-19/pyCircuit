@@ -2618,8 +2618,9 @@ LogicalResult StructuredEmitter::emitRule(DefinitionFacts &definition,
   for (const std::string &cell : rule.transactionCells)
     out << "    " << cell << ".cand = " << cell << ".q;\n    " << cell
         << ".open = false;\n";
-  // The Rule scopes its own queue transfers, own and through children.
-  out << "    pyc_queue_tx_begin();\n";
+  // The Rule owns the queue transfers and memory accesses its body and the
+  // Methods it calls stage, on any instance.
+  out << "    pyc_flow_tx pyc_tx;\n";
   out << "    const bool pyc_fired = [&]() -> bool {\n";
   {
     std::string text;
@@ -2631,10 +2632,9 @@ LogicalResult StructuredEmitter::emitRule(DefinitionFacts &definition,
     out << text;
   }
   out << "    return true;\n    }();\n";
-  // A failed transaction restores the journal it found, like the cell
+  // A failed transaction restores every journal it touched, like the cell
   // candidates above; a fired one keeps its transfers.
-  out << "    if (!pyc_fired) pyc_queue_tx_abort();\n"
-         "    else pyc_queue_tx_end();\n";
+  out << "    if (!pyc_fired) pyc_tx.rollback();\n";
   for (const std::string &cell : rule.transactionCells)
     out << "    if (pyc_fired && " << cell << ".open) {\n      " << cell
         << ".pending = " << cell << ".cand;\n      " << cell
@@ -2763,18 +2763,16 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
   for (ChildFacts &child : definition.children)
     out << "    " << child.member << "->pyc_clear_candidates();\n";
   out << "  }\n";
-  // Transactions scope queue transfers and memory accesses alike, own and
-  // through children.
-  for (StringRef phase : {"begin", "end", "abort"}) {
-    out << "  void pyc_queue_tx_" << phase << "() {\n";
-    for (QueueFacts &queue : definition.queues)
-      out << "    " << queue.member << ".tx_" << phase << "();\n";
-    for (MemoryFacts &memory : definition.memories)
-      out << "    " << memory.member << ".tx_" << phase << "();\n";
-    for (ChildFacts &child : definition.children)
-      out << "    " << child.member << "->pyc_queue_tx_" << phase << "();\n";
-    out << "  }\n";
-  }
+  // Pass control of the step's queue transfers, over the whole subtree: a
+  // new pass starts every staged access over.
+  out << "  void pyc_tx_clear_journal() {\n";
+  for (QueueFacts &queue : definition.queues)
+    out << "    " << queue.member << ".tx_clear_journal();\n";
+  for (MemoryFacts &memory : definition.memories)
+    out << "    " << memory.member << ".tx_clear_journal();\n";
+  for (ChildFacts &child : definition.children)
+    out << "    " << child.member << "->pyc_tx_clear_journal();\n";
+  out << "  }\n";
   // Pass control of the step's queue transfers, over the whole subtree.
   for (auto [query, method] :
        {std::pair{"pyc_tx_overflow", "tx_overflow"},
@@ -2789,15 +2787,10 @@ LogicalResult StructuredEmitter::emitDefinition(DefinitionFacts &definition,
   }
   for (auto [action, method] :
        {std::pair{"pyc_tx_credit_pops", "tx_credit_pops"},
-        std::pair{"pyc_tx_clear_journal", "tx_clear_journal"},
         std::pair{"pyc_tx_drop_credits", "tx_drop_credits"}}) {
     out << "  void " << action << "() {\n";
     for (QueueFacts &queue : definition.queues)
       out << "    " << queue.member << "." << method << "();\n";
-    // A new pass starts every staged access over.
-    if (method == "tx_clear_journal")
-      for (MemoryFacts &memory : definition.memories)
-        out << "    " << memory.member << ".tx_clear_journal();\n";
     for (ChildFacts &child : definition.children)
       out << "    " << child.member << "->" << action << "();\n";
     out << "  }\n";

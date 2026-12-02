@@ -26,9 +26,11 @@ constexpr llvm::StringLiteral flowSupport = R"pyc(#pragma once
 #include <gfsim/flow/SimModule.h>
 #include <gfsim/flow/SimQueue.h>
 #include <gfsim/flow/SimSystem.h>
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -72,6 +74,41 @@ gfsim::Bits<W> pyc_bits_wide(std::uint64_t high, std::uint64_t low) {
 
 inline pyc_bit pyc_bool(bool value) { return pyc_bit{value ? 1u : 0u}; }
 inline pyc_bit pyc_or(pyc_bit a, pyc_bit b) { return a | b; }
+
+// The transaction of the Rule being evaluated. A queue or a memory stages
+// into it, once per resource, the journal that resource had when this Rule
+// first touched it; a Rule that fails restores all of them, whichever
+// instance owns the resource, and a Rule that fires keeps them all.
+class pyc_flow_tx {
+public:
+  pyc_flow_tx() : previous_(current_) { current_ = this; }
+  pyc_flow_tx(const pyc_flow_tx &) = delete;
+  pyc_flow_tx &operator=(const pyc_flow_tx &) = delete;
+  ~pyc_flow_tx() { current_ = previous_; }
+  static pyc_flow_tx *current() { return current_; }
+  // `undo` restores the journal the resource had before this Rule's first
+  // staging into it; it is recorded once per resource.
+  void touch(const void *resource, std::function<void()> undo) {
+    if (std::find(resources_.begin(), resources_.end(), resource) !=
+        resources_.end())
+      return;
+    resources_.push_back(resource);
+    undo_.push_back(std::move(undo));
+  }
+  void rollback() {
+    for (auto it = undo_.rbegin(); it != undo_.rend(); ++it)
+      (*it)();
+    undo_.clear();
+    resources_.clear();
+  }
+
+private:
+  static thread_local pyc_flow_tx *current_;
+  pyc_flow_tx *previous_ = nullptr;
+  std::vector<const void *> resources_;
+  std::vector<std::function<void()>> undo_;
+};
+inline thread_local pyc_flow_tx *pyc_flow_tx::current_ = nullptr;
 
 // One verified pyCircuit FIFO. Work reads the committed SimQueue and stages
 // a transfer. The owning module commits only after the whole-step checks.
@@ -139,9 +176,10 @@ public:
 
   // One staged transfer from an ordered body: push queues the payload and
   // pop removes the head, both applied by commit on this cycle's edge.
-  // A transaction scopes the transfers it stages: begin records the journal
-  // it found, end keeps its own, abort restores the recorded one. Transfers
-  // that other Rules or the parent staged stay. Transactions nest.
+  // The Rule being evaluated owns every transfer its body and the Methods
+  // it calls stage, whatever instance holds the queue: a Rule that fails
+  // restores the journal of each queue it touched, and transfers that
+  // other Rules or the parent staged stay.
   // The bound output side and the staged transfers share one pop port.
   bool tx_pop_ok() const {
     return queue_.Size() > stagedPops_ + (pop_ ? 1u : 0u);
@@ -154,23 +192,13 @@ public:
       pushRefused_ = true;
     return left;
   }
-  void stage_push(const T &data) { stagedPushes_.push_back(data); }
-  void stage_pop() { ++stagedPops_; }
-  void tx_begin() { marks_.emplace_back(stagedPops_, stagedPushes_.size()); }
-  void tx_end() {
-    if (!marks_.empty())
-      marks_.pop_back();
+  void stage_push(const T &data) {
+    touch();
+    stagedPushes_.push_back(data);
   }
-  void tx_abort() {
-    if (marks_.empty()) {
-      stagedPops_ = 0;
-      stagedPushes_.clear();
-      return;
-    }
-    auto [pops, pushes] = marks_.back();
-    marks_.pop_back();
-    stagedPops_ = pops;
-    stagedPushes_.resize(pushes);
+  void stage_pop() {
+    touch();
+    ++stagedPops_;
   }
   // A push may spend a pop that another transaction stages later in the
   // step. The root evaluates the step in passes: each pass credits the pops
@@ -189,7 +217,6 @@ public:
   void tx_clear_journal() {
     stagedPops_ = 0;
     stagedPushes_.clear();
-    marks_.clear();
     pushRefused_ = false;
   }
   void tx_drop_credits() { creditPops_ = 0; }
@@ -206,11 +233,19 @@ public:
     stagedPops_ = 0;
     stagedPushes_.clear();
     creditPops_ = 0;
-    marks_.clear();
     pushRefused_ = false;
   }
 
 private:
+  // The Rule being evaluated records, once per queue, the journal this
+  // queue had when the Rule first staged into it.
+  void touch() {
+    if (pyc_flow_tx *tx = pyc_flow_tx::current())
+      tx->touch(this, [this, pops = stagedPops_, pushes = stagedPushes_.size()] {
+        stagedPops_ = pops;
+        stagedPushes_.resize(pushes);
+      });
+  }
   // True when one more element fits after this edge. The staged pushes take
   // their slots first; only a downstream_pop FIFO spends a pop that lands on
   // this edge, from the bound output side, a credited or a staged transfer.
@@ -241,7 +276,6 @@ private:
   bool outReady_ = false;
   uint32_t stagedPops_ = 0;
   std::vector<T> stagedPushes_;
-  std::vector<std::pair<uint32_t, std::size_t>> marks_;
   uint32_t creditPops_ = 0;
   bool pushRefused_ = false;
 };
@@ -259,11 +293,13 @@ public:
   // One access per port per step: a second one inhibits its Rule.
   bool tx_request_ok() const { return !request_; }
   void stage_request(std::uint64_t address) {
+    touch();
     request_ = true;
     address_ = address;
   }
   bool tx_write_ok() const { return !write_; }
   void stage_write(std::uint64_t address, const T &data) {
+    touch();
     write_ = true;
     writeAddress_ = address;
     writeData_ = data;
@@ -290,13 +326,7 @@ public:
     clear();
   }
 
-  // Transactions scope their accesses like queue transfers.
-  void tx_begin() { requestMark_ = request_; writeMark_ = write_; }
-  void tx_end() {}
-  void tx_abort() {
-    request_ = requestMark_;
-    write_ = writeMark_;
-  }
+  // The Rule being evaluated scopes its accesses like its queue transfers.
   void tx_clear_journal() { clear(); }
 
   void reset() {
@@ -306,9 +336,17 @@ public:
   }
 
 private:
+  // The Rule records, once per memory, the accesses this memory had when
+  // the Rule first staged into it.
+  void touch() {
+    if (pyc_flow_tx *tx = pyc_flow_tx::current())
+      tx->touch(this, [this, request = request_, write = write_] {
+        request_ = request;
+        write_ = write;
+      });
+  }
   void clear() {
     request_ = write_ = false;
-    requestMark_ = writeMark_ = false;
   }
   std::string name_;
   std::uint32_t depth_;
@@ -319,7 +357,6 @@ private:
   bool valid_ = false;
   unsigned idle_ = 0;
   bool request_ = false, write_ = false;
-  bool requestMark_ = false, writeMark_ = false;
 };
 
 // select: the first value when the condition is true.
