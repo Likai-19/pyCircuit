@@ -1702,72 +1702,93 @@ LogicalResult BodyEmitter::emitIf(gfir::IfOp branch) {
     chain_ = outerChain;
     paths_ = std::move(outerPaths);
   });
-  // Both arms updating one value: the result starts as a copy of it.
-  Value mergeRoot;
+  // Each result whose both arms only update one value starts as a copy of
+  // that value, and each arm writes its updates into it in place. The
+  // chains of all merged results of an if go into one set per arm.
+  const unsigned count = branch.getResults().size();
+  SmallVector<Value, 4> mergeRoots(count);
   DenseSet<Operation *> thenChain, elseChain;
-  if (branch.getResults().size() == 1 &&
-      isa<ac::StructType, ac::TableType>(branch.getResult(0).getType())) {
-    gfir::YieldOp yields[2] = {
-        dyn_cast_or_null<gfir::YieldOp>(branch.getThenBody().front().getTerminator()),
-        dyn_cast_or_null<gfir::YieldOp>(branch.getElseBody().front().getTerminator())};
-    DenseSet<Operation *> *chains[2] = {&thenChain, &elseChain};
-    bool merged = yields[0] && yields[1] &&
-                  yields[0].getValues().size() == 1 && yields[1].getValues().size() == 1;
-    Value arms[2] = {merged ? yields[0].getValues()[0] : Value(),
-                     merged ? yields[1].getValues()[0] : Value()};
-    // Every value of a chain but the last is read by the chain alone, so no
-    // reader sees a later write in place of the value it meant.
-    auto confined = [&](const DenseSet<Operation *> &chain, Value yielded) {
-      return llvm::all_of(chain, [&](Operation *op) {
-        return op == yielded.getDefiningOp() ||
-               llvm::all_of(op->getResults(), [&](Value value) {
-                 return llvm::all_of(value.getUsers(), [&](Operation *user) {
-                   return chain.contains(user);
-                 });
+  DenseSet<Operation *> *chains[2] = {&thenChain, &elseChain};
+  gfir::YieldOp yields[2] = {
+      dyn_cast_or_null<gfir::YieldOp>(branch.getThenBody().front().getTerminator()),
+      dyn_cast_or_null<gfir::YieldOp>(branch.getElseBody().front().getTerminator())};
+  const bool yielded = yields[0] && yields[1] &&
+                       yields[0].getValues().size() == count &&
+                       yields[1].getValues().size() == count;
+  // Every value of a chain but the last is read by the chain alone, so no
+  // reader sees a later write in place of the value it meant.
+  auto confined = [&](const DenseSet<Operation *> &chain, Value yielded) {
+    return llvm::all_of(chain, [&](Operation *op) {
+      return op == yielded.getDefiningOp() ||
+             llvm::all_of(op->getResults(), [&](Value value) {
+               return llvm::all_of(value.getUsers(), [&](Operation *user) {
+                 return chain.contains(user);
                });
-      });
-    };
-    if (merged) {
-      // The deepest value both arms update is where their updates start:
-      // one arm may yield a value that is itself an update of an older one.
-      // A value other readers keep cannot serve, so the search goes on
-      // to the next older common value.
-      DenseSet<Value> lineage;
-      for (Value value = arms[0]; value; value = updateBase(value))
-        lineage.insert(value);
-      for (Value base = arms[1]; base && !mergeRoot; base = updateBase(base)) {
-        if (!lineage.contains(base))
-          continue;
-        DenseSet<Operation *> candidate[2];
-        bool ok = true;
-        for (unsigned arm = 0; ok && arm < 2; ++arm)
-          ok = updateChain(arms[arm], base, candidate[arm]) &&
-               confined(candidate[arm], arms[arm]);
-        if (ok) {
-          mergeRoot = base;
-          thenChain = candidate[0];
-          elseChain = candidate[1];
-        }
+             });
+    });
+  };
+  for (unsigned index = 0; yielded && index < count; ++index) {
+    if (!isa<ac::StructType, ac::TableType>(branch.getResult(index).getType()))
+      continue;
+    Value arms[2] = {yields[0].getValues()[index], yields[1].getValues()[index]};
+    // The deepest value both arms update is where their updates start:
+    // one arm may yield a value that is itself an update of an older one.
+    // A value other readers keep cannot serve, so the search goes on to
+    // the next older common value.
+    DenseSet<Value> lineage;
+    for (Value value = arms[0]; value; value = updateBase(value))
+      lineage.insert(value);
+    for (Value base = arms[1]; base && !mergeRoots[index]; base = updateBase(base)) {
+      if (!lineage.contains(base))
+        continue;
+      DenseSet<Operation *> candidate[2];
+      bool ok = true;
+      for (unsigned arm = 0; ok && arm < 2; ++arm)
+        ok = updateChain(arms[arm], base, candidate[arm]) &&
+             confined(candidate[arm], arms[arm]);
+      if (ok) {
+        mergeRoots[index] = base;
+        for (unsigned arm = 0; arm < 2; ++arm)
+          chains[arm]->insert(candidate[arm].begin(), candidate[arm].end());
       }
     }
   }
-  for (Value result : branch.getResults()) {
+  // A merged result whose base is a variable of this body that nothing
+  // but this if's arms reads writes that variable itself: the ifs of a
+  // chain then share one variable and no copy is made between them.
+  SmallVector<bool, 4> shared(count, false);
+  for (auto [index, result] : llvm::enumerate(branch.getResults())) {
+    Value mergeRoot = mergeRoots[index];
+    if (mergeRoot && locals_.contains(mergeRoot) &&
+        depth_.lookup(mergeRoot) == loopDepth_)
+      shared[index] = llvm::all_of(mergeRoot.getUsers(), [&](Operation *user) {
+        return thenChain.contains(user) || elseChain.contains(user) ||
+               user == yields[0].getOperation() ||
+               user == yields[1].getOperation();
+      });
     auto resultType = emitter.type(result.getType(), branch);
     if (failed(resultType))
       return failure();
-    if (result == branch.getResult(0) && mergeRoot) {
+    if (!mergeRoot) {
+      declareVariable(result, *resultType);
+    } else if (shared[index]) {
+      expressions_[result] = expressions_.at(mergeRoot);
+      locals_.insert(result);
+      addressable_.insert(result);
+      depth_[result] = depth_.lookup(mergeRoot);
+    } else {
       auto base = value(mergeRoot);
       if (failed(base))
         return failure();
       declareVariable(result, *resultType, *base);
-    } else
-      declareVariable(result, *resultType);
+    }
   }
   auto emitArm = [&](Region &region, const DenseSet<Operation *> &chain) -> LogicalResult {
     chain_ = &chain;
     paths_.clear();
-    if (mergeRoot)
-      paths_[mergeRoot] = expressions_.at(branch.getResult(0));
+    for (auto [index, result] : llvm::enumerate(branch.getResults()))
+      if (mergeRoots[index])
+        paths_[mergeRoots[index]] = expressions_.at(result);
     for (Operation &op : region.front()) {
       if (chain.contains(&op)) {
         if (failed(emitChainOp(&op)))
@@ -1775,11 +1796,11 @@ LogicalResult BodyEmitter::emitIf(gfir::IfOp branch) {
         continue;
       }
       if (auto yield = dyn_cast<gfir::YieldOp>(op)) {
-        // A merged arm has written its updates into the result in place.
-        if (!mergeRoot)
-          for (auto [index, result] : llvm::enumerate(yield.getValues()))
-            if (failed(store(expressions_.at(branch.getResult(index)), result)))
-              return failure();
+        // A merged result was written into place by its chain.
+        for (auto [index, yieldedValue] : llvm::enumerate(yield.getValues()))
+          if (!mergeRoots[index] &&
+              failed(store(expressions_.at(branch.getResult(index)), yieldedValue)))
+            return failure();
         continue;
       }
       if (auto write = dyn_cast<gfir::WriteOp>(op)) {
