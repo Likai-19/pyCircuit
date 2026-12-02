@@ -242,12 +242,13 @@ public:
   bool transactional = false;
 
 private:
-  // True for a field update that exactly one return, yield or step reads:
-  // the store of that value rewrites its destination, so the update is left
-  // to that store instead of being materialized as a temporary.
+  // True for a record assembled or updated only to be stored, and read by
+  // exactly one return, yield or step: the store of that value writes its
+  // destination directly, so the value is left to that store instead of
+  // being materialized as a temporary.
   bool deferredUpdate(Operation &op) const {
     if (op.getNumResults() != 1 ||
-        !isa<gfir::StructSetOp, gfir::TableSetOp>(&op) ||
+        !isa<gfir::StructSetOp, gfir::TableSetOp, ac::StructCreateOp>(&op) ||
         !op.getResult(0).hasOneUse())
       return false;
     return isa<func::ReturnOp, gfir::YieldOp, gfir::StepOp>(
@@ -276,6 +277,18 @@ private:
   // The variable that an update of `record` may rewrite in place, or empty
   // when the update needs a copy of its own.
   std::optional<std::string> ownedVariable(Value record);
+  // An if whose both arms only update one value merges in place: the result
+  // starts as a copy of that value and each arm writes its fields into it,
+  // in program order. updateChain tells whether an arm's value is such a
+  // chain; while the arm is emitted, chain_ holds its ops and paths_ maps
+  // every value of the chain to where it lives inside the result.
+  static Value updateBase(Value value);
+  bool updateChain(Value result, Value root, DenseSet<Operation *> &ops);
+  LogicalResult emitChainOp(Operation *op);
+  // Where a value of the chain being emitted lives inside the result.
+  FailureOr<std::string> place(Value record, Operation *site);
+  const DenseSet<Operation *> *chain_ = nullptr;
+  DenseMap<Value, std::string> paths_;
   // An expression that names storage for `value`, to bind a reference to:
   // its own when it lives in a variable, a parameter or a member, and a
   // fresh copy otherwise.
@@ -571,8 +584,13 @@ void BodyEmitter::define(Value result, StringRef type, StringRef expression) {
 std::string BodyEmitter::declareVariable(Value result, StringRef type,
                                          StringRef initializer) {
   const std::string name = "pyc_v" + std::to_string(next_++);
+  // A variable that a callee or both arms of an if always assign needs no
+  // zero value first.
+  const bool assigned = isa<ac::StructType, ac::TableType>(result.getType());
   out << "    " << type << ' ' << name
-      << (initializer.empty() ? "{}" : " = " + initializer.str()) << ";\n";
+      << (initializer.empty() ? (assigned ? "" : "{}")
+                              : " = " + initializer.str())
+      << ";\n";
   expressions_[result] = name;
   locals_.insert(result);
   addressable_.insert(result);
@@ -597,6 +615,31 @@ FailureOr<std::string> BodyEmitter::lvalue(Value value, Operation *site) {
 
 LogicalResult BodyEmitter::store(StringRef destination, Value result) {
   Operation *producer = result.getDefiningOp();
+  if (auto create = dyn_cast_or_null<ac::StructCreateOp>(producer);
+      create && !done_.contains(producer) && result.hasOneUse()) {
+    // A record assembled only for this store is written field by field
+    // into the destination: no temporary record is built. Its fields are
+    // all read before the first one is written.
+    auto declaration = emitter.analysis.lookupStruct(
+        cast<ac::StructType>(result.getType()));
+    if (!declaration)
+      return producer->emitOpError() << "struct declaration is unresolved";
+    SmallVector<std::string> fields, expressions;
+    for (auto [raw, operand] : llvm::zip(declaration.getFields(), create.getValues())) {
+      auto field = legal(cast<DictionaryAttr>(raw).getAs<StringAttr>("name").getValue(),
+                         producer);
+      auto expression = value(operand);
+      if (failed(field) || failed(expression))
+        return failure();
+      fields.push_back(*field);
+      expressions.push_back(*expression);
+    }
+    for (auto [field, expression] : llvm::zip(fields, expressions))
+      out << "    " << destination << "." << field << " = " << expression << ";\n";
+    done_.insert(producer);
+    expressions_[result] = destination.str();
+    return success();
+  }
   Value base, replacement;
   if (auto set = dyn_cast_or_null<gfir::StructSetOp>(producer)) {
     base = set.getRecord();
@@ -637,6 +680,117 @@ LogicalResult BodyEmitter::store(StringRef destination, Value result) {
   out << "    " << path << " = " << *updated << ";\n";
   done_.insert(producer);
   expressions_[result] = path;
+  return success();
+}
+
+Value BodyEmitter::updateBase(Value value) {
+  if (auto set = value.getDefiningOp<gfir::StructSetOp>())
+    return set.getRecord();
+  if (auto set = value.getDefiningOp<gfir::TableSetOp>())
+    return set.getTable();
+  return Value();
+}
+
+bool BodyEmitter::updateChain(Value result, Value root,
+                              DenseSet<Operation *> &ops) {
+  // True when `result` is `root` plus a chain of field or element writes,
+  // each on the value the previous write produced. A written field may be
+  // an update chain on the read of that same field, which makes one deeper
+  // write path. Every op of the chain goes into `ops`.
+  if (result == root)
+    return true;
+  Operation *op = result.getDefiningOp();
+  if (!op || !ops.insert(op).second)
+    return false;
+  if (auto set = dyn_cast<gfir::StructSetOp>(op)) {
+    if (!updateChain(set.getRecord(), root, ops))
+      return false;
+    if (set.getFields().size() != 1)
+      return true;
+    const StringRef written = cast<StringAttr>(set.getFields()[0]).getValue();
+    for (Operation *user : set.getRecord().getUsers()) {
+      auto read = dyn_cast<ac::StructGetOp>(user);
+      if (!read || read.getField() != written)
+        continue;
+      DenseSet<Operation *> inner;
+      if (updateChain(set.getValue(), read->getResult(0), inner)) {
+        inner.insert(read);
+        ops.insert(inner.begin(), inner.end());
+        break;
+      }
+    }
+    return true;
+  }
+  if (auto set = dyn_cast<gfir::TableSetOp>(op))
+    return updateChain(set.getTable(), root, ops);
+  return false;
+}
+
+FailureOr<std::string> BodyEmitter::place(Value record, Operation *site) {
+  auto found = paths_.find(record);
+  if (found == paths_.end())
+    return site->emitOpError()
+           << "update chain record is not a value of the merged record";
+  return found->second;
+}
+
+LogicalResult BodyEmitter::emitChainOp(Operation *op) {
+  // Every value of the chain lives where the updated record lives: the
+  // result variable itself, or a path into it. A read of such a value is
+  // taken where it is used, so it sees the writes made so far, as the
+  // original value did.
+  auto adopt = [&](Value value, const std::string &path) {
+    paths_[value] = path;
+    expressions_[value] = path;
+    done_.insert(op);
+  };
+  if (auto read = dyn_cast<ac::StructGetOp>(op)) {
+    auto field = legal(read.getField(), read);
+    auto record = place(read.getValue(), read);
+    if (failed(field) || failed(record))
+      return failure();
+    adopt(read->getResult(0), *record + "." + *field);
+    return success();
+  }
+  if (auto set = dyn_cast<gfir::StructSetOp>(op)) {
+    auto placed = place(set.getRecord(), set);
+    if (failed(placed))
+      return failure();
+    const std::string record = *placed;
+    // A field whose own update chain has written it in place already needs
+    // no further store.
+    if (!chain_->contains(set.getValue().getDefiningOp())) {
+      std::string destination = record;
+      for (Attribute raw : set.getFields()) {
+        auto field = legal(cast<StringAttr>(raw).getValue(), set);
+        if (failed(field))
+          return failure();
+        destination += "." + *field;
+      }
+      auto expression = value(set.getValue());
+      if (failed(expression))
+        return failure();
+      out << "    " << destination << " = " << *expression << ";\n";
+    }
+    adopt(set.getResult(), record);
+    return success();
+  }
+  auto set = cast<gfir::TableSetOp>(op);
+  auto placed = place(set.getTable(), set);
+  if (failed(placed))
+    return failure();
+  std::string destination = *placed;
+  for (Value index : set.getIndices()) {
+    auto subscript = value(index);
+    if (failed(subscript))
+      return failure();
+    destination += "[(" + *subscript + ").value()]";
+  }
+  auto expression = value(set.getValue());
+  if (failed(expression))
+    return failure();
+  out << "    " << destination << " = " << *expression << ";\n";
+  adopt(set.getResult(), *placed);
   return success();
 }
 
@@ -1541,18 +1695,91 @@ LogicalResult BodyEmitter::emitIf(gfir::IfOp branch) {
   auto predicate = value(branch.getPredicate());
   if (failed(predicate))
     return failure();
+  // A nested if restores the chain of the arm it is emitted in.
+  const DenseSet<Operation *> *outerChain = chain_;
+  DenseMap<Value, std::string> outerPaths = std::move(paths_);
+  auto restore = llvm::scope_exit([&] {
+    chain_ = outerChain;
+    paths_ = std::move(outerPaths);
+  });
+  // Both arms updating one value: the result starts as a copy of it.
+  Value mergeRoot;
+  DenseSet<Operation *> thenChain, elseChain;
+  if (branch.getResults().size() == 1 &&
+      isa<ac::StructType, ac::TableType>(branch.getResult(0).getType())) {
+    gfir::YieldOp yields[2] = {
+        dyn_cast_or_null<gfir::YieldOp>(branch.getThenBody().front().getTerminator()),
+        dyn_cast_or_null<gfir::YieldOp>(branch.getElseBody().front().getTerminator())};
+    DenseSet<Operation *> *chains[2] = {&thenChain, &elseChain};
+    bool merged = yields[0] && yields[1] &&
+                  yields[0].getValues().size() == 1 && yields[1].getValues().size() == 1;
+    Value arms[2] = {merged ? yields[0].getValues()[0] : Value(),
+                     merged ? yields[1].getValues()[0] : Value()};
+    // Every value of a chain but the last is read by the chain alone, so no
+    // reader sees a later write in place of the value it meant.
+    auto confined = [&](const DenseSet<Operation *> &chain, Value yielded) {
+      return llvm::all_of(chain, [&](Operation *op) {
+        return op == yielded.getDefiningOp() ||
+               llvm::all_of(op->getResults(), [&](Value value) {
+                 return llvm::all_of(value.getUsers(), [&](Operation *user) {
+                   return chain.contains(user);
+                 });
+               });
+      });
+    };
+    if (merged) {
+      // The deepest value both arms update is where their updates start:
+      // one arm may yield a value that is itself an update of an older one.
+      // A value other readers keep cannot serve, so the search goes on
+      // to the next older common value.
+      DenseSet<Value> lineage;
+      for (Value value = arms[0]; value; value = updateBase(value))
+        lineage.insert(value);
+      for (Value base = arms[1]; base && !mergeRoot; base = updateBase(base)) {
+        if (!lineage.contains(base))
+          continue;
+        DenseSet<Operation *> candidate[2];
+        bool ok = true;
+        for (unsigned arm = 0; ok && arm < 2; ++arm)
+          ok = updateChain(arms[arm], base, candidate[arm]) &&
+               confined(candidate[arm], arms[arm]);
+        if (ok) {
+          mergeRoot = base;
+          thenChain = candidate[0];
+          elseChain = candidate[1];
+        }
+      }
+    }
+  }
   for (Value result : branch.getResults()) {
     auto resultType = emitter.type(result.getType(), branch);
     if (failed(resultType))
       return failure();
-    declareVariable(result, *resultType);
+    if (result == branch.getResult(0) && mergeRoot) {
+      auto base = value(mergeRoot);
+      if (failed(base))
+        return failure();
+      declareVariable(result, *resultType, *base);
+    } else
+      declareVariable(result, *resultType);
   }
-  auto emitArm = [&](Region &region) -> LogicalResult {
+  auto emitArm = [&](Region &region, const DenseSet<Operation *> &chain) -> LogicalResult {
+    chain_ = &chain;
+    paths_.clear();
+    if (mergeRoot)
+      paths_[mergeRoot] = expressions_.at(branch.getResult(0));
     for (Operation &op : region.front()) {
+      if (chain.contains(&op)) {
+        if (failed(emitChainOp(&op)))
+          return failure();
+        continue;
+      }
       if (auto yield = dyn_cast<gfir::YieldOp>(op)) {
-        for (auto [index, result] : llvm::enumerate(yield.getValues()))
-          if (failed(store(expressions_.at(branch.getResult(index)), result)))
-            return failure();
+        // A merged arm has written its updates into the result in place.
+        if (!mergeRoot)
+          for (auto [index, result] : llvm::enumerate(yield.getValues()))
+            if (failed(store(expressions_.at(branch.getResult(index)), result)))
+              return failure();
         continue;
       }
       if (auto write = dyn_cast<gfir::WriteOp>(op)) {
@@ -1585,10 +1812,10 @@ LogicalResult BodyEmitter::emitIf(gfir::IfOp branch) {
     return success();
   };
   out << "    if ((" << *predicate << ").toBool()) {\n";
-  if (failed(emitArm(branch.getThenBody())))
+  if (failed(emitArm(branch.getThenBody(), thenChain)))
     return failure();
   out << "    } else {\n";
-  if (failed(emitArm(branch.getElseBody())))
+  if (failed(emitArm(branch.getElseBody(), elseChain)))
     return failure();
   out << "    }\n";
   return success();
