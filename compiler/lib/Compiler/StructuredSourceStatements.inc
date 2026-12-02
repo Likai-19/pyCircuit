@@ -2,8 +2,8 @@ LogicalResult Importer::structuredIfStatement(
     const AstNode &statement, OpBuilder &at, FlatSymbolRefAttr symbol,
     BranchEnvironment &environment) {
   llvm::StringMap<Instance *> instances;
-  auto guard = expression(statement.child("test"), at, symbol,
-                          environment.values, instances);
+  auto guard = pureTest(statement.child("test"), at, symbol,
+                        environment.values, instances);
   if (failed(guard))
     return failure();
   auto predicate = predicateView(*guard, statement.child("test"), symbol);

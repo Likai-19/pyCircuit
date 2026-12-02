@@ -869,7 +869,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                                     OpBuilder &ifAt,
                                     llvm::StringMap<Value> &ifValues)
               -> LogicalResult {
-            auto guardValue = expression(ifStatement.child("test"), ifAt,
+            auto guardValue = pureTest(ifStatement.child("test"), ifAt,
                                           decl.symbol, ifValues, instances);
             if (failed(guardValue))
               return failure();
@@ -1255,6 +1255,21 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       auto methodCall = [&](const AstNode &call, OpBuilder &callAt,
                             llvm::StringMap<Value> &callValues)
           -> FailureOr<std::optional<SmallVector<Value>>> {
+        // Like the ordinary call path, a Method, queue or memory access is
+        // an effect of the ordered body, never a pure expression: one that
+        // is nested in a branch test or a conditional expression is refused
+        // at the call, whichever entry resolved it.
+        auto refusePure = [&](bool memory) -> LogicalResult {
+          if (!activeSourceEffects || !activeSourceEffects->pureExpression)
+            return success();
+          auto diagnostic =
+              mlir::emitError(call.location(b.getContext(), source.path));
+          if (memory)
+            return diagnostic << "Memory operations require a Rule body, "
+                                 "not a guard or selector";
+          return diagnostic << "Method calls are forbidden in branch tests "
+                               "and conditional expressions";
+        };
         // A bare call of one of this Module's own Methods is sac.call self.
         // A local of the same name shadows the Method.
         if (call.kind() == "Call" && call.child("func").kind() == "Name" &&
@@ -1263,6 +1278,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           auto &own = sourceMethods[decl.node.string("name")];
           auto method = own.find(methodName);
           if (method != own.end()) {
+            if (failed(refusePure(/*memory=*/false)))
+              return failure();
             const SourceCallableDecl &callee = method->second;
             size_t argCount = call.array("args").size();
             if (argCount != callee.inputs.size() ||
@@ -1356,6 +1373,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               return error() << "unknown memory interface '" << methodName
                              << "'";
             }
+            if (failed(refusePure(/*memory=*/true)))
+              return failure();
             if (!call.array("keywords").empty() ||
                 call.array("args").size() != argTypes.size())
               return error() << "memory " << methodName
@@ -1427,6 +1446,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             return error() << "unknown queue interface '" << methodName
                            << "'";
           }
+          if (failed(refusePure(/*memory=*/false)))
+            return failure();
           size_t argCount = call.array("args").size();
           if (argCount != argTypes.size())
             return error() << "queue " << methodName
@@ -1500,6 +1521,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         if (!methodType)
           return error() << "Method '" << methodName
                          << "' is absent from the receiver interface";
+        if (failed(refusePure(/*memory=*/false)))
+          return failure();
         size_t argCount = call.array("args").size();
         if (argCount != methodType.getNumInputs())
           return error() << "Method call arguments differ from Method '"
@@ -1614,7 +1637,7 @@ std::function<LogicalResult(const AstNode &, OpBuilder &,
     emitRuleIf = [&](const AstNode &ifStatement, OpBuilder &ifAt,
                      llvm::StringMap<Value> &ifValues,
                      llvm::StringSet<> &ifLocals) -> LogicalResult {
-  auto guardValue = expression(ifStatement.child("test"), ifAt, decl.symbol,
+  auto guardValue = pureTest(ifStatement.child("test"), ifAt, decl.symbol,
                                ifValues, instances);
   if (failed(guardValue))
     return failure();

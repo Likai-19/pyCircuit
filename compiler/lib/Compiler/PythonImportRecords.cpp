@@ -1068,6 +1068,12 @@ private:
              llvm::StringMap<Instance *> &instances,
              std::optional<Type> expected = std::nullopt,
              llvm::StringMap<SmallVector<Value>> *captures = nullptr);
+  // The test of a branch in a structured ordered body: a pure expression,
+  // so a Method, queue or memory call nested in it is refused like one in
+  // the ordinary path.
+  FailureOr<Value>
+  pureTest(const AstNode &node, OpBuilder &at, FlatSymbolRefAttr owner,
+           llvm::StringMap<Value> &values, llvm::StringMap<Instance *> &instances);
   FailureOr<Type> expressionType(const AstNode &node,
                                  llvm::StringMap<Value> &values,
                                  llvm::StringMap<Instance *> &instances,
@@ -4168,6 +4174,19 @@ FailureOr<Value> Importer::expression(
     return joinSourceValues(*condition, *a, *c, node, at, ownerSymbol);
   }
   return error() << "unsupported hardware expression '" << node.kind() << "'";
+}
+
+FailureOr<Value> Importer::pureTest(
+    const AstNode &node, OpBuilder &at, FlatSymbolRefAttr ownerSymbol,
+    llvm::StringMap<Value> &values, llvm::StringMap<Instance *> &instances) {
+  bool saved = activeSourceEffects && activeSourceEffects->pureExpression;
+  if (activeSourceEffects)
+    activeSourceEffects->pureExpression = true;
+  auto restore = llvm::scope_exit([&] {
+    if (activeSourceEffects)
+      activeSourceEffects->pureExpression = saved;
+  });
+  return expression(node, at, ownerSymbol, values, instances);
 }
 
 FailureOr<Value>
