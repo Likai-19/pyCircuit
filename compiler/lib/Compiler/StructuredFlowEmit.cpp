@@ -237,6 +237,8 @@ private:
   llvm::raw_ostream &out;
   DenseMap<Value, Value> captures_;
   DenseMap<Value, std::string> expressions_;
+  // Values declared ahead and assigned at first use.
+  DenseMap<Value, std::function<LogicalResult()>> pending_;
   DenseSet<Operation *> done_;
   DenseSet<Operation *> active_;
   unsigned next_ = 0;
@@ -514,6 +516,17 @@ FailureOr<std::string> BodyEmitter::value(Value result) {
   auto found = expressions_.find(result);
   if (found != expressions_.end())
     return found->second;
+  // A value declared ahead is assigned here, at its first use.
+  auto pending = pending_.find(result);
+  if (pending != pending_.end()) {
+    auto assign = std::move(pending->second);
+    pending_.erase(pending);
+    if (failed(assign()))
+      return failure();
+    found = expressions_.find(result);
+    if (found != expressions_.end())
+      return found->second;
+  }
   Operation *op = result.getDefiningOp();
   if (!op)
     return emitError(result.getLoc()) << "value is not available in this rule";
@@ -771,17 +784,29 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
     if (found == definition.queueIndices.end())
       return call.emitOpError() << "queue access receiver is not local";
     QueueFacts &queue = definition.queues[found->second];
-    // The ready lane consults the output-side ready binding.
-    std::string outReady = "pyc_false";
-    if (queueOp.getOutReady()) {
-      auto expression = value(queueOp.getOutReady());
-      if (failed(expression))
-        return failure();
-      outReady = *expression;
-    }
     if (call.getOutputs().size() != 3)
       return call.emitOpError() << "queue status requires three results";
-    define(call.getOutputs()[0], queue.member + ".ready(" + outReady + ")");
+    if (!queueOp.getOutReady()) {
+      define(call.getOutputs()[0], queue.member + ".ready(pyc_false)");
+    } else {
+      // The ready lane consults the output-side binding, which may be
+      // computed through this very status: a child fed by the queue drives
+      // the queue's ready. The lane takes its value at first use, so the
+      // valid and data lanes do not wait for it.
+      Value lane = call.getOutputs()[0];
+      const std::string name = "pyc_v" + std::to_string(next_++);
+      out << "    [[maybe_unused]] pyc_bit " << name << "{};\n";
+      pending_[lane] = [this, queueOp, &queue, lane,
+                        name]() mutable -> LogicalResult {
+        auto expression = value(queueOp.getOutReady());
+        if (failed(expression))
+          return failure();
+        out << "    " << name << " = " << queue.member << ".ready("
+            << *expression << ");\n";
+        expressions_[lane] = name;
+        return success();
+      };
+    }
     define(call.getOutputs()[1], queue.member + ".valid()");
     define(call.getOutputs()[2], queue.member + ".data()");
     return success();
