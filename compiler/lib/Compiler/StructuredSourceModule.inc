@@ -1382,8 +1382,14 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             SmallVector<Value> actuals;
             for (auto [index, expected] : llvm::enumerate(argTypes)) {
               AstNode actualNode = call.item("args", index);
+              // A null Type is the unconstrained address hint; wrapping it
+              // in an engaged optional would hand expression a null Type to
+              // dereference. The address carries no hint.
+              std::optional<Type> hint;
+              if (expected)
+                hint = expected;
               auto value = expression(actualNode, callAt, decl.symbol,
-                                      callValues, instances, expected);
+                                      callValues, instances, hint);
               if (failed(value))
                 return failure();
               // The address keeps any Bits spelling; the data is the element.
