@@ -1170,8 +1170,21 @@ LogicalResult BodyEmitter::emitValue(Operation *op) {
         return success();
       };
     }
-    define(call.getOutputs()[1], queue.member + ".valid()");
-    define(call.getOutputs()[2], queue.member + ".data()");
+    // These lanes read committed state throughout a Work pass. Reuse the
+    // view between queue preparation, Rule captures, and output publication.
+    auto defineCommittedLane = [&](Value lane, StringRef accessor) {
+      const std::string expression = queue.member + "." + accessor.str() + "()";
+      if (lane.use_empty() || lane.hasOneUse()) {
+        define(lane, expression);
+        return;
+      }
+      const std::string name = "pyc_v" + std::to_string(next_++);
+      out << "    const auto &" << name << " = " << expression << ";\n";
+      define(lane, name);
+      addressable_.insert(lane);
+    };
+    defineCommittedLane(call.getOutputs()[1], "valid");
+    defineCommittedLane(call.getOutputs()[2], "data");
     return success();
   }
   if (auto call = dyn_cast<gfir::CallOp>(op); call && (rule || method)) {
