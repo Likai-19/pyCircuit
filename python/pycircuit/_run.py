@@ -61,8 +61,8 @@ def run_command(
 ) -> None:
     if execution not in (None, "functional", "timing"):
         raise _DriverError("execution must be functional or timing")
-    if ir not in ("acir", "structured"):
-        raise _DriverError("IR must be acir or structured")
+    if ir != "structured":
+        raise _DriverError("IR must be structured")
     if memory is not None and (
         inputs is not None
         or model is None
@@ -120,9 +120,7 @@ def run_command(
     package = installed / "share/pycircuit/cmake"
     if not (package / "pycircuitConfig.cmake").is_file():
         raise _DriverError(f"toolchain has no Runtime CMake package: {package}")
-    default_run = Path.cwd() / ".pycircuit_out/run" / directory.name
-    if ir == "structured":
-        default_run = default_run / "structured"
+    default_run = Path.cwd() / ".pycircuit_out/run" / directory.name / "structured"
     if execution:
         default_run = default_run / execution / (model or "system")
     build = Path(build_dir).resolve() if build_dir else (default_run / target).resolve()
@@ -157,9 +155,6 @@ def run_command(
                 for line in cache.read_text().splitlines()
                 if line.startswith(key + ":")
             ]
-            if key == "PYC_EXAMPLE_IR" and not found:
-                # Earlier runs without a recorded selection used Source ACIR.
-                found = ["acir"]
             if found != [selected] if selected is not None else found not in ([], [""]):
                 raise _DriverError(
                     "build directory belongs to another IR, execution or model selection"

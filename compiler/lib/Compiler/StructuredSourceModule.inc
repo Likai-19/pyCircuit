@@ -1,6 +1,22 @@
 namespace {
 // Suffix of the capture key that carries a named instance's handle.
 constexpr char kInstanceHandleSuffix[] = "#handle";
+
+bool hasOrdinalTuplePorts(ArrayAttr ports) {
+  if (!ports || ports.empty())
+    return false;
+  for (auto [index, raw] : llvm::enumerate(ports)) {
+    StringRef name = cast<StringAttr>(raw).getValue();
+    std::string prefix = "result_" + std::to_string(index);
+    if (!name.consume_front(prefix))
+      return false;
+    unsigned collision;
+    if (!name.empty() &&
+        (!name.consume_front("_") || name.getAsInteger(10, collision)))
+      return false;
+  }
+  return true;
+}
 } // namespace
 
 LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
@@ -48,6 +64,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   if (failed(signature))
     return failure();
   b.setInsertionPointToEnd(body->getBody());
+  ArrayAttr outputNames = portNames(b, decl.outputs);
   SmallVector<NamedAttribute> moduleAttrs{
       b.getNamedAttr("sym_name", b.getStringAttr(decl.symbol.getValue())),
       b.getNamedAttr("source_owner", owner),
@@ -58,11 +75,15 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           TypeAttr::get(FunctionType::get(b.getContext(), mergedInputTypes,
                                           decl.type.getResults()))),
       b.getNamedAttr("input_names", portNames(b, mergedInputs)),
-      b.getNamedAttr("output_names", portNames(b, decl.outputs)),
+      b.getNamedAttr("output_names", outputNames),
       b.getNamedAttr("domains",
                      b.getArrayAttr({b.getStringAttr("default")})),
       b.getNamedAttr("root_kind",
                      b.getStringAttr(decl.system ? "system" : "module"))};
+  if (decl.returnShape == ReturnShape::Tuple)
+    moduleAttrs.push_back(b.getNamedAttr("ac.return_form", b.getStringAttr("tuple")));
+  else if (decl.returnShape == ReturnShape::Mapping && hasOrdinalTuplePorts(outputNames))
+    moduleAttrs.push_back(b.getNamedAttr("ac.return_form", b.getStringAttr("mapping")));
   using ac::detail::ValueKind;
   SmallVector<NamedAttribute> argumentKinds;
   for (const Port &input : mergedInputs) {
@@ -342,6 +363,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   };
 
   auto &rules = sourceRules[decl.node.string("name")];
+  const auto &relativeReferences = staticInstanceReferences[decl.symbol.getValue()];
+  llvm::StringMap<Value> namedAllocations;
 
   // A child Module call is one sac.instance per call, named after the callee,
   // and one sac.call that evaluates it where its results are used. The callee
@@ -354,6 +377,18 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // states, a local may be rebound by a later module call result; the graph
   // keeps both SSA values.
   llvm::StringSet<> moduleLocals;
+  auto bindModuleValue = [&](const AstNode &target, Value value) -> LogicalResult {
+    StringRef name = target.string("id");
+    bool isHandle = isa<ac::ModuleRefType>(value.getType());
+    if (isHandle && moduleValues.contains(name))
+      return mlir::emitError(target.location(b.getContext(), source.path))
+             << "a Module instance handle requires an unused name: '" << name
+             << "'";
+    moduleValues[name] = value;
+    if (!isHandle)
+      moduleLocals.insert(name);
+    return success();
+  };
   llvm::StringSet<> queueOutputs;
   // Every named child instance keeps its handle here, even when the Name
   // itself binds the child's outputs: the Name still names the child for
@@ -531,6 +566,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   // immutable result names and participates in the same graph wiring.
   std::optional<llvm::StringMap<unsigned>> graphWrites;
   llvm::StringSet<> graphResultNames;
+  llvm::StringMap<AstNode> graphModuleResults;
   llvm::StringSet<> explicitPinNames;
   for (size_t index = 0; index < decl.node.array("body").size(); ++index) {
     auto statement = decl.node.item("body", index);
@@ -544,19 +580,26 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       continue;
     auto rhs = statement.child("value");
     auto target = statement.item("targets", 0);
-    if (!moduleCall(rhs) && !(target.kind() == "Tuple" && queueCall(rhs)))
+    const MemoryCallPlan *memory =
+        memoryKind(rhs).empty() ? nullptr : memoryPlan(rhs, decl.symbol);
+    if (!moduleCall(rhs) && !(target.kind() == "Tuple" && queueCall(rhs)) &&
+        !(memory && memory->handleName.empty()))
       continue;
     auto record = [&](const AstNode &leaf) {
-      if (leaf.kind() == "Name")
-        graphResultNames.insert(leaf.string("id"));
+      if (leaf.kind() == "Name") {
+        StringRef name = leaf.string("id");
+        graphResultNames.insert(name);
+        if (moduleCall(rhs))
+          graphModuleResults.try_emplace(name, statement);
+      }
       return success();
     };
     if (failed(forEachAssignmentLeaf(target, record)))
       return failure();
   }
   // Pin expressions capture their ordinary SSA bindings at the source
-  // occurrence. Only unique module outputs and raw Queue status may be
-  // filled in when the rest of the graph has been built.
+  // occurrence. Unique Module, Queue and Memory results may be filled in
+  // when the rest of the graph has been built.
   struct GraphBindings {
     llvm::StringMap<Value> values;
     llvm::StringMap<Instance *> registers;
@@ -584,6 +627,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     GraphBindings bindings;
   };
   SmallVector<PendingQueueSides, 0> pendingQueueSides;
+  struct PendingMemoryInputs {
+    Operation *call;
+    const MemoryCallPlan *plan;
+    GraphBindings bindings;
+  };
+  SmallVector<PendingMemoryInputs, 0> pendingMemoryInputs;
   llvm::DenseMap<Value, AstNode> queuePayloadAnnotations;
 
   auto collectActualNames = [&](auto &&self, DictionaryAttr node,
@@ -665,7 +714,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   };
   auto structuredModuleCall = [&](const AstNode &call,
                                   llvm::StringMap<Value> &values,
-                                  StringRef bindingName = {})
+                                  llvm::StringMap<Instance *> &registers,
+                                  StringRef bindingName = {},
+                                  bool deferPins = false)
       -> FailureOr<SmallVector<Value>> {
     AstNode function = call.child("func");
     auto binding = lookupBinding(function);
@@ -784,12 +835,16 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     }();
     if (failed(actuals))
       return failure();
-    auto bindings = freezeGraphBindings(call, *actuals, values);
-    if (failed(bindings))
-      return failure();
+    GraphBindings bindings;
+    if (!deferPins) {
+      auto frozen = freezeGraphBindings(call, *actuals, values);
+      if (failed(frozen))
+        return failure();
+      bindings = std::move(*frozen);
+    }
     ModuleCallInputs pins;
-    if (!explicitPins && bindings->forwardNames.empty()) {
-      auto lowered = lowerModuleCallInputs(*actuals, signature, logicalInputs, values, instances);
+    if (!explicitPins && !deferPins && bindings.forwardNames.empty()) {
+      auto lowered = lowerModuleCallInputs(*actuals, signature, logicalInputs, values, registers);
       if (failed(lowered))
         return failure();
       pins = std::move(*lowered);
@@ -812,6 +867,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     Operation *instance = createOp(
         at, location, "sac.instance", pins.references, {handleType},
         instanceAttrs);
+    if (!relativeReferences.empty() && !bindingName.empty())
+      namedAllocations.try_emplace(bindingName, instance->getResult(0));
     recordSourceSite("ac.instance", decl.symbol, call, at.getStringAttr(name));
     SmallVector<Type> callInputs{handleType};
     for (Type input : signature.getInputs())
@@ -845,10 +902,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           bindingName, ExplicitModuleInputs{pendingModuleInputs.size(),
                                            std::move(formals), std::move(ports)});
     }
-    if (explicitPins || !bindings->forwardNames.empty())
+    if (explicitPins || deferPins || !bindings.forwardNames.empty())
       pendingModuleInputs.push_back(
           {instance, evaluation, signature, std::move(logicalInputs),
-           std::move(*actuals), std::move(*bindings)});
+           std::move(*actuals), std::move(bindings)});
     // The source kind of a scalar result is separate from its packed type.
     // For imported modules, the header carries the same facts as the body.
     if (provider) {
@@ -880,6 +937,136 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     if (!explicitPins)
       llvm::append_range(callResults, evaluation->getResults());
     return callResults;
+  };
+
+  auto hasTupleReturn = [&](const AstNode &call) {
+    auto function = call.child("func");
+    if (auto found = local.find(function.string("id")); found != local.end())
+      return modules[found->second].returnShape == ReturnShape::Tuple;
+    auto binding = lookupBinding(function);
+    if (!binding || !binding->declaration)
+      return false;
+    auto declaration = binding->declaration;
+    if (auto form = declaration->getAttrOfType<StringAttr>("ac.return_form"))
+      return form.getValue() == "tuple";
+    // Saved SAC interfaces from before return-form metadata use the
+    // canonical ordinal port spelling for authored tuples.
+    return hasOrdinalTuplePorts(declaration->getAttrOfType<ArrayAttr>("output_names"));
+  };
+  auto resultBindingOffset = [&](const AstNode &call, const AstNode &target,
+                                  size_t targets, size_t results) -> unsigned {
+    if (target.kind() == "Name" && results == 1)
+      return 0;
+    // An ordinary Module result can be bound together with its receiver.
+    // A source tuple already defines its exact number of ordinary outputs.
+    if (target.kind() == "Tuple" && results > 1 && targets == results &&
+        !hasTupleReturn(call))
+      return 0;
+    return 1;
+  };
+
+  struct PredeclaredModuleCall {
+    SmallVector<Value> results;
+    size_t pending;
+  };
+  llvm::DenseMap<DictionaryAttr, PredeclaredModuleCall> predeclaredModuleCalls;
+  auto completeGraphNames = [&](ArrayRef<StringRef> names, const AstNode &site,
+                                llvm::StringMap<Value> &values)
+      -> LogicalResult {
+    for (StringRef name : names) {
+      auto provider = graphModuleResults.find(name);
+      if (values.contains(name) || instances.contains(name) ||
+          provider == graphModuleResults.end())
+        continue;
+      if (!graphWrites)
+        graphWrites.emplace(sourceNameWrites(decl.node));
+      if (graphWrites->lookup(name) != 1 || boundHardwareIdentity(name))
+        return mlir::emitError(site.location(b.getContext(), source.path))
+               << "ambiguous forward graph result '" << name << "'";
+
+      const AstNode &statement = provider->second;
+      AstNode target = statement.item("targets", 0);
+      AstNode call = statement.child("value");
+      StringRef bindingName;
+      size_t ordinal = 0;
+      size_t arity = 1;
+      if (target.kind() == "Name") {
+        bindingName = target.string("id");
+        if (explicitPinNames.contains(bindingName))
+          continue;
+      } else if (target.kind() == "Tuple") {
+        arity = target.array("elts").size();
+        while (ordinal < arity && target.item("elts", ordinal).string("id") != name)
+          ++ordinal;
+        if (ordinal == arity)
+          continue;
+      } else {
+        continue;
+      }
+      auto existing = predeclaredModuleCalls.find(call.value);
+      if (existing == predeclaredModuleCalls.end()) {
+        // The source site owns one allocation. Its results can have uses now,
+        // but its actuals must be bound where the declaration is authored.
+        size_t pending = pendingModuleInputs.size();
+        auto outputs = structuredModuleCall(call, values, instances, bindingName,
+                                            /*deferPins=*/true);
+        if (failed(outputs))
+          return failure();
+        existing = predeclaredModuleCalls
+            .try_emplace(call.value, PredeclaredModuleCall{std::move(*outputs), pending})
+            .first;
+      }
+      const auto &outputs = existing->second.results;
+      unsigned offset = resultBindingOffset(call, target, arity, outputs.size());
+      if (outputs.size() != arity + offset)
+        return mlir::emitError(call.location(b.getContext(), source.path))
+               << "forward Module result target arity must match its declaration";
+      if (ordinal + offset != 0)
+        values.try_emplace(name, outputs[ordinal + offset]);
+    }
+    return success();
+  };
+  auto completeGraphExpressionValues = [&](const AstNode &expression,
+                                           llvm::StringMap<Value> &values) {
+    llvm::StringSet<> names, directNames;
+    collectActualNames(collectActualNames, expression.value, names, &directNames);
+    auto namesInOrder = llvm::to_vector(directNames.keys());
+    llvm::sort(namesInOrder);
+    return completeGraphNames(namesInOrder, expression, values);
+  };
+  auto bindDeclaredModuleCall = [&](const AstNode &call,
+                                   llvm::StringMap<Value> &values,
+                                   StringRef bindingName)
+      -> FailureOr<SmallVector<Value>> {
+    auto existing = predeclaredModuleCalls.find(call.value);
+    if (existing == predeclaredModuleCalls.end())
+      return structuredModuleCall(call, values, instances, bindingName);
+    auto &pending = pendingModuleInputs[existing->second.pending];
+    auto frozen = freezeGraphBindings(call, pending.actuals, values);
+    if (failed(frozen))
+      return failure();
+    pending.bindings = std::move(*frozen);
+    return std::move(existing->second.results);
+  };
+
+  Block *graphBlock = at.getInsertionBlock();
+  auto outerGraphModuleCall = std::move(structuredGraphModuleCall);
+  auto restoreGraphModuleCall = llvm::scope_exit([&] {
+    structuredGraphModuleCall = std::move(outerGraphModuleCall);
+  });
+  structuredGraphModuleCall =
+      [&](const AstNode &call, OpBuilder &callAt, llvm::StringMap<Value> &values,
+          llvm::StringMap<Instance *> &registers) -> FailureOr<Value> {
+    if (callAt.getInsertionBlock() != graphBlock)
+      return mlir::emitError(call.location(b.getContext(), source.path))
+             << "Module calls must bind in the Module graph scope";
+    auto outputs = structuredModuleCall(call, values, registers);
+    if (failed(outputs))
+      return failure();
+    if (outputs->size() != 2)
+      return mlir::emitError(call.location(b.getContext(), source.path))
+             << "a Module call in an expression requires exactly one result";
+    return outputs->back();
   };
 
   // A queue allocation declares one sac.queue resource with its raw sides
@@ -1000,29 +1187,49 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
     return handle;
   };
 
-  // A storage memory allocation declares one sac.memory resource:
-  // ac.sync_mem[T](depth=), likewise sync_mem_dp and byte_mem. The binding
-  // plan that the declaration pass validated carries the depth and payload.
-  // The handle is immutable; Rules and methods access the memory through it.
-  auto structuredMemory = [&](const AstNode &call, StringRef name)
-      -> FailureOr<Value> {
-    auto occurrence = sourceOccurrence(b, decl.symbol, call);
-    auto plan = llvm::find_if(
-        memoryPlans, [&](const MemoryCallPlan &candidate) {
-          return candidate.occurrence == occurrence;
-        });
-    if (plan == memoryPlans.end())
-      return error() << "memory allocation has no validated binding plan";
-    Type payload = cast<TypeAttr>(plan->typeArguments.front()).getValue();
-    return createOp(
-               at, call.location(b.getContext(), source.path), "sac.memory", {},
-               {ac::PrimitiveType::get(b.getContext(), payload)},
-               {at.getNamedAttr("sym_name", at.getStringAttr(name)),
-                at.getNamedAttr("element", TypeAttr::get(payload)),
-                at.getNamedAttr("kind", at.getStringAttr(memoryKind(call))),
-                at.getNamedAttr("depth",
-                                at.getI64IntegerAttr(plan->depth))})
-        ->getResult(0);
+  auto structuredMemory = [&](const MemoryCallPlan &plan,
+                              const llvm::StringMap<Value> &values) -> LogicalResult {
+    const AstNode &call = plan.call;
+    bool raw = plan.handleName.empty();
+    std::string stem = raw ? ("memory_" + plan.resultNames.front())
+                           : plan.handleName;
+    std::string name = stem;
+    for (unsigned suffix = 1; declaredNames.contains(name); ++suffix)
+      name = (Twine(stem) + "__" + Twine(suffix)).str();
+    declaredNames.insert(name);
+    Type payload = cast<TypeAttr>(plan.typeArguments.front()).getValue();
+    auto handleType = ac::PrimitiveType::get(b.getContext(), payload);
+    SmallVector<NamedAttribute> attrs{
+        at.getNamedAttr("sym_name", at.getStringAttr(name)),
+        at.getNamedAttr("element", TypeAttr::get(payload)),
+        at.getNamedAttr("kind", at.getStringAttr(memoryKind(call))),
+        at.getNamedAttr("depth", at.getI64IntegerAttr(plan.depth))};
+    if (raw)
+      attrs.push_back(at.getNamedAttr("access", at.getStringAttr("raw")));
+    auto location = call.location(b.getContext(), source.path);
+    Value handle = createOp(at, location, "sac.memory", {}, {handleType}, attrs)
+                       ->getResult(0);
+    if (!raw) {
+      moduleValues[plan.handleName] = handle;
+      return success();
+    }
+    auto bindings = freezeGraphBindings(call, plan.actuals, values);
+    if (failed(bindings))
+      return failure();
+    auto outputs = ArrayRef(plan.resultTypes).take_front(plan.resultNames.size());
+    auto signature = FunctionType::get(b.getContext(), {handleType}, outputs);
+    auto *evaluation = createOp(
+        at, location, "sac.call", {handle}, outputs,
+        {at.getNamedAttr("interface", at.getStringAttr("raw")),
+         at.getNamedAttr("function_type", TypeAttr::get(signature)),
+         at.getNamedAttr("operandSegmentSizes", at.getDenseI32ArrayAttr({1, 0}))});
+    pendingMemoryInputs.push_back({evaluation, &plan, std::move(*bindings)});
+    for (auto [index, output] : llvm::enumerate(evaluation->getResults())) {
+      moduleValues[plan.resultNames[index]] = output;
+      if (plan.resultFixedBits[index])
+        fixedValues.insert(output);
+    }
+    return success();
   };
 
   // The source reads a Rule name as that Rule's value for this cycle. Each
@@ -1139,7 +1346,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         value = results->front();
       } else if (moduleCall(element)) {
         // A child evaluation whose single output is this Module's output.
-        auto call = structuredModuleCall(element, values);
+        auto call = structuredModuleCall(element, values, instances);
         if (failed(call))
           return failure();
         if (call->size() != 2)
@@ -1191,7 +1398,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         return failure();
       llvm::append_range(pending, producer->getOperands());
       unsigned ordinal = cast<OpResult>(current).getResultNumber();
-      if (isa<scf::IfOp, sac::IfOp, sac::MatchOp>(producer)) {
+      if (isa<sac::IfOp, sac::MatchOp>(producer)) {
         for (Region &arm : producer->getRegions())
           if (!arm.empty() &&
               ordinal < arm.front().getTerminator()->getNumOperands())
@@ -1208,6 +1415,48 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   using RuleOwners = SmallVector<std::pair<unsigned, const StateOwner *>>;
   std::function<FailureOr<BoundRule>(const SourceCallableDecl &, const RuleOwners &)>
       bindInvokedRule;
+  auto authoredLocation = [&](OpBuilder &at, const AstNode &site) {
+    auto span = sourceSpan(at, source.path, site);
+    auto coordinate = [&](StringRef key) {
+      return span.getAs<IntegerAttr>(key).getValue().getZExtValue();
+    };
+    return FileLineColRange::get(
+        at.getContext(), source.path, coordinate("line"), coordinate("column"),
+        coordinate("end_line"), coordinate("end_column"));
+  };
+  DenseMap<std::pair<DictionaryAttr, StringAttr>, unsigned> recordedControls;
+  auto recordControlSite = [&](Operation *control, const AstNode &site,
+                               sac::RuleOp rule) {
+    auto occurrence = sourceOccurrence(at, decl.symbol, site);
+    auto anchor = rule.getSymNameAttr();
+    auto [entry, inserted] =
+        recordedControls.try_emplace({occurrence, anchor}, recordedControls.size());
+    if (inserted)
+      authoredSites.push_back(
+          {at.getStringAttr("ac.control"), occurrence, authoredLocation(at, site), anchor});
+    control->setAttr("ac.authored_control", at.getArrayAttr({
+        decl.symbol, at.getI32IntegerAttr(entry->second)}));
+  };
+  llvm::DenseSet<std::pair<StringAttr, Attribute>> recordedEffectSites;
+  auto emitSourceEffect = [&](OpBuilder &at, const AstNode &statement,
+                              StringRef kind, ValueRange values,
+                              ArrayRef<NamedAttribute> payload) {
+    auto occurrence = sourceOccurrence(at, decl.symbol, statement);
+    auto location = statement.location(b.getContext(), source.path);
+    SmallVector<NamedAttribute> attrs(payload);
+    attrs.push_back(at.getNamedAttr("kind", at.getStringAttr(kind)));
+    auto site = occurrence.get("site");
+    attrs.push_back(at.getNamedAttr("site", site));
+    createOp(at, location, "sac.effect", values, {}, attrs);
+    auto operation = at.getStringAttr(kind == "assert" ? "ac.expect" : "ac.observe");
+    // Multiple registrations of a template share its authored effect span.
+    // The distinct Rule registrations still own their runtime observations.
+    if (!recordedEffectSites.insert({operation, site}).second)
+      return;
+    authoredSites.push_back(
+        {operation, occurrence, authoredLocation(at, statement), {}});
+  };
+
   auto emitRuleRegion = [&](Region &region, SourceCallableDecl &callable,
                             const AstNode &declaration, bool guard,
                             bool isMethod,
@@ -1292,26 +1541,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         }
       }
       OpBuilder inside = OpBuilder::atBlockEnd(block);
-      SourceEffectContext context{&decl,   &callable, &ruleStates,
-                                  &instances, &methods, guard};
+      SourceEffectContext context{&decl, &callable, &ruleStates};
       auto *previousEffects = activeSourceEffects;
       activeSourceEffects = &context;
       auto restoreEffects = llvm::scope_exit(
           [&] { activeSourceEffects = previousEffects; });
-
-      if (guard) {
-        AstNode predicateNode = callable.syntax.guard.child("body");
-        auto value = expression(predicateNode, inside, decl.symbol, values,
-                                instances);
-        if (failed(value))
-          return failure();
-        auto predicate = predicateView(*value, predicateNode, decl.symbol);
-        if (failed(predicate))
-          return failure();
-        createOp(inside, predicateNode.location(b.getContext(), source.path),
-                 "sac.yield", {predicate->value}, {}, {});
-        return success();
-      }
 
       // A Method call on a captured module-reference handle evaluates to
       // its results; a void Method call is an effect statement with no
@@ -1325,13 +1559,15 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         // is nested in a branch test or a conditional expression is refused
         // at the call, whichever entry resolved it.
         auto refusePure = [&](bool memory) -> LogicalResult {
-          if (!activeSourceEffects || !activeSourceEffects->pureExpression)
+          if (!guard && !context.pureExpression)
             return success();
           auto diagnostic =
               mlir::emitError(call.location(b.getContext(), source.path));
           if (memory)
             return diagnostic << "Memory operations require a Rule body, "
                                  "not a guard or selector";
+          if (guard)
+            return diagnostic << "guard cannot call a Method";
           return diagnostic << "Method calls are forbidden in branch tests "
                                "and conditional expressions";
         };
@@ -1382,8 +1618,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                   callValues, instances);
               if (failed(value))
                 return failure();
-              auto converted = exactType(*value, formal.type, actualNode,
-                                          callAt);
+              auto converted = callee.syntax.marker == MarkerKind::Method
+                                   ? bindMethodActual(*value, formal, actualNode, callAt)
+                                   : exactType(*value, formal.type, actualNode, callAt);
               if (failed(converted))
                 return failure();
               actuals.push_back(*converted);
@@ -1661,36 +1898,41 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
               llvm::map_to_vector(invocation->getResults(),
                                   [](Value value) { return value; }));
         }
-        Operation *target = SymbolTable::lookupNearestSymbolFrom(
-            module, refType.getModule());
-        // A local module's sac.module is in this unit's symbol table; an
-        // imported module's declaration lives in the header registry.
-        if (!target || (target->getName().getStringRef() != "sac.module" &&
-                        target->getName().getStringRef() != "sac.module.import"))
-          target = headers.lookupDeclaration(refType.getModule());
+        // Local Method signatures are prepared before any body is emitted.
+        // Imported signatures come from the provider's published interface.
+        StringRef receiverSymbol = refType.getModule().getValue();
+        StringRef receiverLeaf = receiverSymbol;
+        if (receiverSymbol.contains('.'))
+          receiverLeaf = receiverSymbol.rsplit('.').second;
+        const ModuleDecl *localProvider = nullptr;
+        if (auto found = local.find(receiverLeaf);
+            found != local.end() &&
+            modules[found->second].symbol == refType.getModule())
+          localProvider = &modules[found->second];
+        Operation *imported =
+            localProvider ? nullptr : headers.lookupDeclaration(refType.getModule());
         FunctionType methodType;
-        DictionaryAttr methodResultKinds;
-        if (target && target->getName().getStringRef() == "sac.module") {
-          for (Operation &op : target->getRegion(0).front())
-            if (op.getName().getStringRef() == "sac.method" &&
-                SymbolTable::getSymbolVisibility(&op) !=
-                    SymbolTable::Visibility::Private &&
-                op.getAttrOfType<StringAttr>("sym_name").getValue() ==
-                    methodName) {
-              methodType = cast<FunctionType>(
-                  op.getAttrOfType<TypeAttr>("function_type").getValue());
-              methodResultKinds = op.getAttrOfType<DictionaryAttr>("result_kinds");
-              break;
+        const SourceCallableDecl *localMethod = nullptr;
+        DictionaryAttr methodArgumentKinds, methodResultKinds;
+        if (localProvider) {
+          auto catalog = sourceMethods.find(receiverLeaf);
+          if (catalog != sourceMethods.end()) {
+            auto found = catalog->second.find(methodName);
+            if (found != catalog->second.end() &&
+                found->second.syntax.marker == MarkerKind::Method) {
+              localMethod = &found->second;
+              methodType = localMethod->type;
             }
-        } else if (target &&
-                   target->getName().getStringRef() == "sac.module.import") {
-          if (auto table = target->getAttrOfType<ArrayAttr>("methods"))
+          }
+        } else if (imported && isa<sac::ModuleImportOp>(imported)) {
+          if (auto table = imported->getAttrOfType<ArrayAttr>("methods"))
             for (Attribute raw : table) {
               auto entry = cast<DictionaryAttr>(raw);
               auto name = entry.getAs<StringAttr>("name");
               auto type = entry.getAs<TypeAttr>("type");
               if (name && type && name.getValue() == methodName) {
                 methodType = cast<FunctionType>(type.getValue());
+                methodArgumentKinds = entry.getAs<DictionaryAttr>("argument_kinds");
                 methodResultKinds = entry.getAs<DictionaryAttr>("result_kinds");
                 break;
               }
@@ -1710,25 +1952,53 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           allocation = captures[capture.getArgNumber() - explicitInputs.size()].second;
         if (auto child = allocation.getDefiningOp<sac::InstanceOp>()) {
           if (auto integers = child.getIntegerActualsAttr()) {
-            auto specialized = substitute(methodType, target->getAttrDictionary(),
-                                          integers.getValue(), {});
+            DictionaryAttr parameters;
+            if (localProvider) {
+              auto signature = moduleSignatureAttrs(*localProvider);
+              if (failed(signature))
+                return failure();
+              parameters = *signature;
+            } else {
+              parameters = imported->getAttrDictionary();
+            }
+            auto specialized =
+                substitute(methodType, parameters, integers.getValue(), {});
             if (failed(specialized))
               return failure();
             methodType = cast<FunctionType>(*specialized);
           }
         }
         size_t argCount = call.array("args").size();
-        if (argCount != methodType.getNumInputs())
-          return error() << "Method call arguments differ from Method '"
-                         << methodName << "'";
+        if (argCount != methodType.getNumInputs() ||
+            !call.array("keywords").empty())
+          return error() << "Method '" << methodName
+                         << "' takes its positional arguments only";
+        auto sourceKindAt = [](DictionaryAttr kinds, size_t index)
+            -> std::optional<ac::detail::ValueKind> {
+          auto kind = kinds ? kinds.getAs<StringAttr>(std::to_string(index))
+                            : StringAttr();
+          if (kind && kind.getValue() == "boolean")
+            return ac::detail::ValueKind::Boolean;
+          if (kind && kind.getValue() == "integer")
+            return ac::detail::ValueKind::Integer;
+          return std::nullopt;
+        };
         SmallVector<Value> actuals;
         for (size_t index = 0; index < argCount; ++index) {
-          auto actual = expression(call.item("args", index), callAt,
-                                   decl.symbol, callValues, instances,
-                                   methodType.getInput(index));
+          AstNode site = call.item("args", index);
+          Type type = methodType.getInput(index);
+          auto sourceKind = localMethod ? localMethod->inputs[index].sourceKind
+                                        : sourceKindAt(methodArgumentKinds, index);
+          Port formal{"", type, site, sourceKind,
+                      isa<ac::BitsType>(type) && !sourceKind};
+          auto actual = expression(site, callAt, decl.symbol, callValues,
+                                   instances, type);
           if (failed(actual))
             return failure();
-          actuals.push_back(*actual);
+          auto converted = bindMethodActual(*actual, formal, site, callAt);
+          if (failed(converted))
+            return failure();
+          actuals.push_back(*converted);
         }
         SmallVector<Type> callInputs{receiverValue.getType()};
         // The call signature follows the evaluated actuals: declared types
@@ -1752,13 +2022,11 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         for (auto [ordinal, result] : llvm::enumerate(invocation->getResults())) {
           if (!isa<ac::BitsType>(result.getType()))
             continue;
-          auto kind = methodResultKinds
-                          ? methodResultKinds.getAs<StringAttr>(std::to_string(ordinal))
-                          : StringAttr();
-          if (kind && kind.getValue() == "boolean")
-            remember(result, ac::detail::ValueKind::Boolean);
-          else if (kind && kind.getValue() == "integer")
-            remember(result, ac::detail::ValueKind::Integer);
+          auto sourceKind =
+              localMethod ? localMethod->resultContracts[ordinal].sourceKind
+                          : sourceKindAt(methodResultKinds, ordinal);
+          if (sourceKind)
+            remember(result, sourceKind);
           else
             fixedValues.insert(result);
         }
@@ -1773,6 +2041,22 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         structuredCallResolver = std::move(previousResolver);
       });
       structuredCallResolver = methodCall;
+
+      if (guard) {
+        AstNode predicateNode = callable.syntax.guard.child("body");
+        auto value = expression(predicateNode, inside, decl.symbol, values,
+                                instances);
+        if (failed(value))
+          return failure();
+        auto predicate = predicateView(*value, predicateNode, decl.symbol);
+        if (failed(predicate))
+          return failure();
+        auto *yield = createOp(inside, predicateNode.location(b.getContext(), source.path),
+                               "sac.yield", {predicate->value}, {}, {});
+        if (auto rule = dyn_cast<sac::RuleOp>(region.getParentOp()))
+          recordControlSite(yield, callable.syntax.guard, rule);
+        return success();
+      }
 
       SmallVector<Value> yielded;
       bool returned = false;
@@ -1862,20 +2146,6 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                  "sac.store", operands, {}, attrs);
         return success();
       };
-  auto emitSourceEffect = [&](OpBuilder &at, const AstNode &statement,
-                              StringRef kind, ValueRange values,
-                              ArrayRef<NamedAttribute> payload) {
-    auto occurrence = sourceOccurrence(at, decl.symbol, statement);
-    auto location = statement.location(b.getContext(), source.path);
-    SmallVector<NamedAttribute> attrs(payload);
-    attrs.push_back(at.getNamedAttr("kind", at.getStringAttr(kind)));
-    attrs.push_back(at.getNamedAttr("site", occurrence.get("site")));
-    createOp(at, location, "sac.effect", values, {}, attrs);
-    authoredSites.push_back(
-        {at.getStringAttr(kind == "assert" ? "ac.expect" : "ac.observe"),
-         occurrence, location, {}});
-  };
-
       auto ruleLocalBoundary = [&](const AstNode &statement, StringRef name)
           -> FailureOr<BindingBoundary> {
         AstNode annotation = statement.child("annotation");
@@ -2008,6 +2278,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       auto emitRuleBranch = [&](Value predicate, const AstNode &site,
                                 OpBuilder &ifAt, RuleValues &ifValues,
                                 RuleLocals &ifLocals, RuleArm lowerArm,
+                                AstNode authoredTest = {},
                                 StringRef phase = "source branch")
           -> LogicalResult {
         Location ifLoc = site.location(b.getContext(), source.path);
@@ -2124,6 +2395,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         complete.addRegion()->takeBody(branch->getRegion(0));
         complete.addRegion()->takeBody(branch->getRegion(1));
         Operation *done = ifAt.create(complete);
+        if (auto rule = dyn_cast<sac::RuleOp>(region.getParentOp());
+            rule && authoredTest)
+          recordControlSite(done, authoredTest, rule);
         branch->erase();
         for (auto [index, name] : llvm::enumerate(merged)) {
           Value joined = done->getResult(index);
@@ -2504,17 +2778,26 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       emitRuleIf = [&](const AstNode &statement, OpBuilder &at,
                        RuleValues &scope, RuleLocals &locals) -> LogicalResult {
         AstNode test = statement.child("test");
+        Block *block = at.getInsertionBlock();
+        Operation *previous = block->empty() ? nullptr : &block->back();
         auto value = pureTest(test, at, decl.symbol, scope, instances);
         if (failed(value))
           return failure();
         auto guard = predicateView(*value, test, decl.symbol);
         if (failed(guard))
           return failure();
+        auto *control = guard->value.getDefiningOp();
+        auto rule = dyn_cast<sac::RuleOp>(region.getParentOp());
+        if (rule && isa_and_nonnull<ac::BitsCompareOp, ac::BitsUnaryOp,
+                                  ac::BitsBinaryOp, ac::BitsSelectOp>(control) &&
+            control->getBlock() == block &&
+            (!previous || (previous != control && previous->isBeforeInBlock(control))))
+          recordControlSite(control, test, rule);
         return emitRuleBranch(guard->value, statement, at, scope, locals,
                               [&](unsigned index, OpBuilder &arm, RuleValues &values) {
           return emitRuleSuite(statement, index ? "orelse" : "body", 0,
                                arm, values, locals, false);
-        });
+        }, test);
       };
       emitRuleMatch = [&](const AstNode &statement, OpBuilder &at,
                           RuleValues &scope, RuleLocals &locals) -> LogicalResult {
@@ -2540,7 +2823,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
             if (alternative)
               return self(self, index + 1, armAt, armScope);
             return emitRuleSuite(arm.originalSite, "body", 0, armAt, armScope, locals, false);
-          });
+          }, arm.originalSite.child("pattern"));
         };
         return next(next, 0, at, scope);
       };
@@ -2939,7 +3222,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                     scope[whileBroken] = broken;
                   }
                   return success();
-                })))
+                }, test)))
               return failure();
             stop = bodyValues.lookup(whileStop);
           }
@@ -3062,7 +3345,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                     return success();
                   return emitRuleSuite(loopStatement, "orelse", 0, at, scope, loopLocals,
                                        false);
-                }, "source loop-else branch")))
+                }, {}, "source loop-else branch")))
               return failure();
           }
         }
@@ -3536,6 +3819,43 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       if (used.contains(name) && !formalNames.contains(name))
         captures.push_back({name.str() + kInstanceHandleSuffix,
                            instanceHandles.lookup(name)});
+    SmallVector<StringRef> selectedReferences;
+    for (const auto &entry : relativeReferences)
+      if (reads.contains(entry.first()))
+        selectedReferences.push_back(entry.first());
+    llvm::sort(selectedReferences);
+    for (StringRef name : selectedReferences) {
+      const auto &reference = relativeReferences.find(name)->second;
+      auto diagnostic = [&] {
+        return mlir::emitError(
+            reference.declaration.location(b.getContext(), source.path));
+      };
+      if (reference.ancestorDepth || reference.childNames.size() != 1)
+        return diagnostic()
+               << "Rule receiver must be a direct child or declared Module-reference interface";
+      StringRef child = reference.childNames.front().getValue();
+      // A selector names an authored allocation, never a wire, a forwarded
+      // reference formal, or a generated instance symbol of the same spelling.
+      auto allocation = graphModuleResults.find(child);
+      if (!namedAllocations.contains(child) &&
+          allocation != graphModuleResults.end() &&
+          allocation->second.item("targets", 0).kind() == "Name") {
+        llvm::StringMap<Value> forwardValues;
+        if (failed(completeGraphNames({child}, reference.declaration,
+                                      forwardValues)))
+          return failure();
+      }
+      Value handle = namedAllocations.lookup(child);
+      if (!handle)
+        return diagnostic() << "instance_ref names no direct child '" << child
+                            << "'";
+      if (cast<ac::ModuleRefType>(handle.getType()).getModule() !=
+          reference.expectedModule)
+        return diagnostic() << "instance_ref provider does not match the "
+                               "nominal Module of direct child '"
+                            << child << "'";
+      captures.push_back({name.str() + kInstanceHandleSuffix, handle});
+    }
     // A helper closes over its declaration-time SSA values. A caller can
     // use the helper after a local Name has been rebound to a different SSA
     // value, so carry the original binding separately from authored Names.
@@ -3582,18 +3902,23 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
           at.getNamedAttr("argument_names", at.getArrayAttr(argumentNames)));
     }
     if (isMethod) {
-      SmallVector<NamedAttribute> kinds;
-      for (auto [ordinal, output] : llvm::enumerate(callable.resultContracts)) {
-        StringRef kind;
-        if (output.sourceKind == ac::detail::ValueKind::Boolean)
-          kind = "boolean";
-        else if (output.sourceKind == ac::detail::ValueKind::Integer)
-          kind = "integer";
-        if (!kind.empty())
-          kinds.push_back(at.getNamedAttr(std::to_string(ordinal), at.getStringAttr(kind)));
-      }
-      if (!kinds.empty())
-        callableAttrs.push_back(at.getNamedAttr("result_kinds", at.getDictionaryAttr(kinds)));
+      auto appendValueKinds = [&](StringRef name, ArrayRef<Port> ports) {
+        SmallVector<NamedAttribute> kinds;
+        for (auto [ordinal, port] : llvm::enumerate(ports)) {
+          StringRef kind;
+          if (port.sourceKind == ac::detail::ValueKind::Boolean)
+            kind = "boolean";
+          else if (port.sourceKind == ac::detail::ValueKind::Integer)
+            kind = "integer";
+          if (!kind.empty())
+            kinds.push_back(at.getNamedAttr(std::to_string(ordinal),
+                                            at.getStringAttr(kind)));
+        }
+        if (!kinds.empty())
+          callableAttrs.push_back(at.getNamedAttr(name, at.getDictionaryAttr(kinds)));
+      };
+      appendValueKinds("argument_kinds", callable.inputs);
+      appendValueKinds("result_kinds", callable.resultContracts);
     }
     Operation *rule = createOp(
         at, declaration.location(b.getContext(), source.path),
@@ -3663,6 +3988,8 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   bool moduleReturned = false;
   for (size_t i = 0; i < decl.node.array("body").size(); ++i) {
     AstNode statement = decl.node.item("body", i);
+    if (staticReferenceAssignments.contains(namespaceSite(statement)))
+      continue;
     if (statement.kind() == "FunctionDef") {
       if (statement.array("decorator_list").empty()) {
         if (failed(declareValueHelper(statement, decl.symbol, moduleValues)))
@@ -3782,8 +4109,10 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         auto aliased = moduleValues.find(rhs.string("id"));
         if (aliased != moduleValues.end() &&
             isa<ac::ModuleRefType>(aliased->second.getType())) {
+          Value handle = aliased->second;
           for (AstNode leaf : targets)
-            moduleValues[leaf.string("id")] = aliased->second;
+            if (failed(bindModuleValue(leaf, handle)))
+              return failure();
           continue;
         }
       }
@@ -3838,15 +4167,12 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         }
         continue;
       }
-      // A storage memory allocation likewise declares one module resource:
-      // ac.sync_mem[T](depth=), sync_mem_dp and byte_mem.
-      if (target.kind() == "Name" && !memoryKind(rhs).empty()) {
-        if (targets.size() != 1)
-          return error() << "a memory allocation binds one Name";
-        auto memory = structuredMemory(rhs, target.string("id"));
-        if (failed(memory))
+      if (!memoryKind(rhs).empty()) {
+        const MemoryCallPlan *plan = memoryPlan(rhs, decl.symbol);
+        if (!plan)
+          return error() << "memory allocation has no validated binding plan";
+        if (failed(structuredMemory(*plan, values)))
           return failure();
-        moduleValues[target.string("id")] = *memory;
         continue;
       }
       // A fixed-result producer (table.first, argmin, the encoders) binds
@@ -3880,19 +4206,17 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
                    << "tuple Module result targets must be distinct Names";
         StringRef bindingName = target.kind() == "Name" ? target.string("id")
                                                       : StringRef();
-        auto call = structuredModuleCall(rhs, values, bindingName);
+        auto call = bindDeclaredModuleCall(rhs, values, bindingName);
         if (failed(call))
           return failure();
         if (target.kind() == "Name" &&
             (call->size() == 2 || explicitModuleInputs.contains(bindingName)))
           instanceHandles[targets.front().string("id")] = call->front();
-        // The implicit receiver is never a tuple output. A Name can retain it
-        // for an output-free or separately bound instance.
-        auto first = call->begin();
-        if (target.kind() != "Name" || call->size() != 1)
-          ++first;
-        results.assign(first, call->end());
+        unsigned offset = resultBindingOffset(rhs, target, targets.size(), call->size());
+        results.assign(call->begin() + offset, call->end());
       } else {
+        if (failed(completeGraphExpressionValues(rhs, values)))
+          return failure();
         auto value = expression(rhs, at, decl.symbol, values, instances);
         if (failed(value))
           return failure();
@@ -3901,10 +4225,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       if (targets.size() != results.size())
         return error() << "SAC module assignment targets differ in count "
                           "from the value results";
-      for (auto [leaf, result] : llvm::zip(targets, results)) {
-        moduleValues[leaf.string("id")] = result;
-        moduleLocals.insert(leaf.string("id"));
-      }
+      for (auto [leaf, result] : llvm::zip(targets, results))
+        if (failed(bindModuleValue(leaf, result)))
+          return failure();
       continue;
     }
     if (statement.kind() == "Expr") {
@@ -3944,7 +4267,7 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
         // A bare child Module call instantiates the callee and evaluates it;
         // its outputs, if any, stay unused here.
         auto callValues = expressionValues();
-        auto evaluation = structuredModuleCall(call, callValues);
+        auto evaluation = structuredModuleCall(call, callValues, instances);
         if (failed(evaluation))
           return failure();
         continue;
@@ -4035,6 +4358,25 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
       operands.push_back(*value);
     }
     pending.queue->setOperands(operands);
+  }
+  for (PendingMemoryInputs &pending : pendingMemoryInputs) {
+    if (failed(bindForwardResults(pending.call, pending.bindings)))
+      return failure();
+    auto pins = lowerRawMemoryInputs(*pending.plan, at, decl.symbol,
+                                     pending.bindings.values,
+                                     pending.bindings.registers);
+    if (failed(pins))
+      return failure();
+    SmallVector<Value> operands{pending.call->getOperand(0)};
+    llvm::append_range(operands, *pins);
+    pending.call->setOperands(operands);
+    pending.call->setAttr(
+        "operandSegmentSizes",
+        b.getDenseI32ArrayAttr({1, static_cast<int32_t>(pins->size())}));
+    pending.call->setAttr(
+        "function_type",
+        TypeAttr::get(FunctionType::get(b.getContext(), ValueRange(operands).getTypes(),
+                                       pending.call->getResultTypes())));
   }
   // Execution roles are declared with source names, whereas SAC instance
   // symbols are allocation identities and may be generated from the callee.

@@ -32,7 +32,9 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
 
+#include <algorithm>
 #include <functional>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -328,6 +330,7 @@ public:
       attrs.erase("parameters");
       attrs.erase("argument_kinds");
       attrs.erase("result_kinds");
+      attrs.erase("ac.return_form");
       attrs.erase("root_kind");
       attrs.erase("execution_model");
       attrs.erase("system_samples");
@@ -393,12 +396,15 @@ public:
         return failure();
     }
     if (isa<sac::EffectOp>(source)) {
-      for (StringRef name : {"check_id", "observation_id", "site", "location"})
+      for (StringRef name : {"check_id", "observation_id", "location"})
         attrs.erase(name);
     }
     if (guardYield) {
       results.clear();
+      auto control = attrs.get("ac.authored_control");
       attrs.clear();
+      if (control)
+        attrs.set("ac.authored_control", control);
     }
     state.addOperands(operands);
     state.addTypes(results);
@@ -531,6 +537,7 @@ private:
     if (isa<sac::MethodOp>(owner)) {
       llvm::append_range(signatureInputs, signature.getInputs());
       attrs.erase("argument_names");
+      attrs.erase("argument_kinds");
       attrs.erase("sym_visibility");
       attrs.erase("result_kinds");
       operands.clear();
@@ -1097,7 +1104,8 @@ private:
           ac::verifyStructuredSourceInterfaceStructure(unit.header, emitError);
       if (failed(interface))
         return failure();
-      hasNamespaceImports |= interface->interfaces.size() > 1;
+      hasNamespaceImports |= interface->interfaces.size() > 1 ||
+                             !interface->importBindings.empty();
       if (Attribute raw = unit.header->getAttr(detail::moduleContractsAttr)) {
         auto contracts = dyn_cast<DictionaryAttr>(raw);
         if (!contracts)
@@ -1187,8 +1195,7 @@ private:
       }
     }
     if (requireOwningDefinitions && (hasNamespaceImports || hasModuleContracts)) {
-      auto registry =
-          SourceHeaderRegistry::create(context, headers, emitError, /*structured=*/true);
+      auto registry = SourceHeaderRegistry::create(context, headers, emitError);
       if (failed(registry))
         return failure();
       llvm::StringMap<std::string> digests;
@@ -1575,7 +1582,8 @@ private:
     if (failed(buildRoot(resetSemantics)) || failed(rejectConstantReferences()))
       return failure();
     stripStructuredProvenance(*package_);
-    attachSourceSites(owners);
+    if (failed(attachSourceSites(owners)))
+      return failure();
     if (failed(verify(*package_)))
       return failure();
     WalkResult residual = package_->walk([](Operation *op) {
@@ -1589,7 +1597,7 @@ private:
     return success();
   }
 
-  void attachSourceSites(ArrayRef<Attribute> owners) {
+  LogicalResult attachSourceSites(ArrayRef<Attribute> owners) {
     DenseMap<Attribute, SmallVector<Attribute>> tables;
     DenseSet<Attribute> retainedGroups;
     DenseMap<Attribute, NamedAttrList> aliases;
@@ -1620,6 +1628,61 @@ private:
     }
     if (!records.empty())
       (*package_)->setAttr(ac::detail::sourceSitesAttr, builder.getArrayAttr(records));
+    // Authored sites travel through cloning, then become references to the
+    // selected and sorted side table. Repeated invocations share one row.
+    using SiteKey = std::pair<Attribute, Attribute>;
+    DenseMap<SiteKey, DenseI32ArrayAttr> references;
+    SmallVector<std::pair<Operation *, SiteKey>> sites;
+    package_->walk([&](Operation *op) {
+      if (auto effect = dyn_cast<gfir::EffectOp>(op)) {
+        auto site = effect->removeAttr("site");
+        if (!site)
+          return;
+        auto name = builder.getStringAttr(effect.getKind() == "assert" ?
+                                             "ac.expect" : "ac.observe");
+        SiteKey key{name, site};
+        references.try_emplace(key);
+        sites.emplace_back(effect, key);
+      } else if (auto control = op->removeAttr("ac.authored_control")) {
+        SiteKey key{builder.getStringAttr("ac.control"), control};
+        references.try_emplace(key);
+        sites.emplace_back(op, key);
+      }
+    });
+    if (sites.empty())
+      return success();
+    for (auto [file, raw] : llvm::enumerate(records)) {
+      auto record = cast<ArrayAttr>(raw);
+      auto owner = cast<DictionaryAttr>(record[0]);
+      for (auto [definition, group] : llvm::enumerate(cast<ArrayAttr>(record[1]))) {
+        unsigned row = 0, control = 0;
+        if (failed(ac::detail::readAuthoredSites(
+                owner, builder.getArrayAttr({group}),
+                [&](ac::detail::AuthoredSite authored) -> LogicalResult {
+                  auto ordinal = row++;
+                  Attribute site = authored.occurrence.get("site");
+                  if (authored.operation.getValue() == "ac.control")
+                    site = builder.getArrayAttr({cast<ArrayAttr>(group)[0],
+                                                 builder.getI32IntegerAttr(control++)});
+                  auto ref = references.find({authored.operation, site});
+                  if (ref == references.end())
+                    return success();
+                  if (ref->second)
+                    return emitError() << "duplicate authored source site";
+                  if (std::max({size_t(file), size_t(definition), size_t(ordinal)}) >
+                      size_t(std::numeric_limits<int32_t>::max()))
+                    return emitError() << "authored source reference is too large";
+                  ref->second = builder.getDenseI32ArrayAttr({
+                      int32_t(file), int32_t(definition), int32_t(ordinal)});
+                  return success();
+                }, emitError)))
+          return failure();
+      }
+    }
+    for (auto &[op, site] : sites)
+      if (auto reference = references.lookup(site))
+        op->setAttr(isa<gfir::EffectOp>(op) ? "source_site" : "ac.control_site", reference);
+    return success();
   }
 
   ArrayRef<StructuredLinkUnit> units;
@@ -1724,6 +1787,13 @@ verifyStructuredPackage(ModuleOp package, ac::detail::EmitError emitError) {
   LogicalResult status = success();
   SymbolTable symbols(package);
   package->walk([&](Operation *op) {
+    for (StringRef name : {"ac.after", "ac.callable_after"}) {
+      if (op->hasAttr(name)) {
+        status = op->emitOpError("retired callable order in structured package: ")
+                 << name;
+        return WalkResult::interrupt();
+      }
+    }
     if (op->getDialect() && op->getDialect()->getNamespace() == "sac") {
       status = op->emitOpError("residual SAC operation in structured package");
       return WalkResult::interrupt();

@@ -3,6 +3,7 @@
 #include "pycircuit/Dialect/SAC/SACDialect.h"
 #include "Dialect/ACIR/ACIRSourceContracts.h"
 #include "pycircuit/Dialect/ACIR/SourceEffects.h"
+#include "pycircuit/Dialect/ACIR/SourceIdentifier.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/OpImplementation.h"
@@ -270,18 +271,31 @@ static LogicalResult verifyResultKinds(Operation *op, DictionaryAttr kinds,
   return success();
 }
 
-static LogicalResult verifyMethodResultKinds(Operation *op, Attribute raw,
-                                             TypeRange results) {
+static LogicalResult verifyMethodValueKinds(Operation *op, Attribute raw,
+                                            TypeRange types, StringRef attribute,
+                                            StringRef subject) {
   if (!raw)
     return success();
   auto kinds = dyn_cast<DictionaryAttr>(raw);
   if (!kinds)
-    return op->emitOpError("Method result_kinds must be a dictionary");
+    return op->emitOpError() << "Method " << attribute << " must be a dictionary";
   Builder builder(op->getContext());
   SmallVector<Attribute> ordinals;
-  for (size_t ordinal = 0; ordinal < results.size(); ++ordinal)
+  for (size_t ordinal = 0; ordinal < types.size(); ++ordinal)
     ordinals.push_back(builder.getStringAttr(std::to_string(ordinal)));
-  return verifyResultKinds(op, kinds, builder.getArrayAttr(ordinals), results);
+  return verifyResultKinds(op, kinds, builder.getArrayAttr(ordinals), types,
+                           attribute, subject);
+}
+
+static LogicalResult verifyModuleReturnForm(Operation *op, FunctionType signature) {
+  Attribute raw = op->getAttr("ac.return_form");
+  if (!raw)
+    return success();
+  auto form = dyn_cast<StringAttr>(raw);
+  if (!form || (form.getValue() != "tuple" && form.getValue() != "mapping") ||
+      signature.getNumResults() == 0)
+    return op->emitOpError("ac.return_form requires a tuple or mapping with outputs");
+  return success();
 }
 
 LogicalResult ModuleOp::verify() {
@@ -292,6 +306,8 @@ LogicalResult ModuleOp::verify() {
                                              [&] { return emitOpError(); })))
       return failure();
   FunctionType signature = getFunctionType();
+  if (failed(verifyModuleReturnForm(getOperation(), signature)))
+    return failure();
   if (getInputNames().size() != signature.getNumInputs() ||
       getOutputNames().size() != signature.getNumResults())
     return emitOpError("port name counts must match the function signature");
@@ -374,12 +390,33 @@ void ModuleImportOp::print(OpAsmPrinter &printer) {
       (*this)->getAttrs(), {"sym_name", "function_type"});
 }
 
+static LogicalResult verifyMethodArgumentNames(Operation *op, Attribute raw,
+                                               FunctionType type) {
+  auto names = dyn_cast_or_null<ArrayAttr>(raw);
+  if (!names || names.size() != type.getNumInputs())
+    return op->emitOpError("Method argument names must match its signature");
+  llvm::StringSet<> seen;
+  for (Attribute argument : names) {
+    auto name = dyn_cast<StringAttr>(argument);
+    if (!name)
+      return op->emitOpError("Method argument names must be strings");
+    if (failed(ac::detail::verifyPythonAstIdentifier(
+            name.getValue(), true, [&] { return op->emitOpError(); })))
+      return failure();
+    if (!seen.insert(name.getValue()).second)
+      return op->emitOpError("Method argument names must be unique");
+  }
+  return success();
+}
+
 LogicalResult ModuleImportOp::verify() {
   if (!isa<mlir::ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires unit placement");
   if (getKind() != "pure" && getKind() != "clocked")
     return emitOpError("kind must be pure or clocked");
   FunctionType signature = getFunctionType();
+  if (failed(verifyModuleReturnForm(getOperation(), signature)))
+    return failure();
   if (auto rootKind = getRootKindAttr()) {
     if (rootKind.getValue() != "system")
       return emitOpError("interface root_kind must be system when present");
@@ -422,10 +459,13 @@ LogicalResult ModuleImportOp::verify() {
       return emitOpError("methods entries need name, function type, "
                          "argument_names and guard");
     auto methodType = cast<FunctionType>(type.getValue());
-    if (methodType.getNumInputs() != argumentNames.size())
-      return emitOpError("method argument_names must match the method type");
-    if (failed(verifyMethodResultKinds(getOperation(), method.get("result_kinds"),
-                                      methodType.getResults())))
+    if (failed(verifyMethodArgumentNames(getOperation(), argumentNames,
+                                         methodType)))
+      return failure();
+    if (failed(verifyMethodValueKinds(getOperation(), method.get("argument_kinds"),
+                                      methodType.getInputs(), "argument_kinds", "argument")) ||
+        failed(verifyMethodValueKinds(getOperation(), method.get("result_kinds"),
+                                      methodType.getResults(), "result_kinds", "result")))
       return failure();
   }
   return success();
@@ -620,6 +660,8 @@ LogicalResult MemoryOp::verify() {
   StringRef kind = getKind();
   if (kind != "sync_mem" && kind != "sync_mem_dp" && kind != "byte_mem")
     return emitOpError("kind must be sync_mem, sync_mem_dp or byte_mem");
+  if (auto access = getAccessAttr(); access && access.getValue() != "raw")
+    return emitOpError("explicit access must be raw");
   if (getHandle().getType() !=
       ac::PrimitiveType::get(getContext(), getElement()))
     return emitOpError("handle type must be !ac.primitive<element>");
@@ -841,6 +883,21 @@ LogicalResult CallOp::verify() {
       return emitOpError("memory access requires an interface");
     StringRef name = interface.getValue();
     Type element = memory.getPayload();
+    if (name == "raw") {
+      auto allocation = getReceiver().getDefiningOp<MemoryOp>();
+      if (!isa<ModuleOp>((*this)->getParentOp()) || !allocation ||
+          allocation->getBlock() != (*this)->getBlock() ||
+          !allocation.getAccessAttr() || type.getInput(0) != receiverType)
+        return emitOpError("raw Memory requires a local graph allocation");
+      unsigned reads = allocation.getKind() == "sync_mem_dp" ? 2 : 1;
+      unsigned write = allocation.getKind() == "byte_mem" ? 1 : 2 * reads;
+      if (payloadInputs.size() != write + 4 || type.getNumResults() != reads ||
+          payload(write + 2) != element ||
+          !llvm::all_of(type.getResults(),
+                        [&](Type resultType) { return resultType == element; }))
+        return emitOpError("raw Memory pins and results must match its layout");
+      return success();
+    }
     if (!isOrderedOwner((*this)->getParentOp()))
       return emitOpError("Memory access requires an ordered body");
     if (name == "request") {
@@ -1713,10 +1770,16 @@ void MethodOp::print(OpAsmPrinter &printer) {
 LogicalResult MethodOp::verify() {
   if (!isa<ModuleOp>((*this)->getParentOp()))
     return emitOpError("requires direct sac.module placement");
+  if ((*this)->hasAttr("ac.after") || (*this)->hasAttr("ac.callable_after"))
+    return emitOpError("Method ordering is determined by the calling Rule");
   FunctionType signature = getFunctionType();
-  if (failed(verifyMethodResultKinds(getOperation(),
-                                    (*this)->getAttr("result_kinds"),
-                                    signature.getResults())))
+  if (Attribute names = (*this)->getAttr("argument_names");
+      names && failed(verifyMethodArgumentNames(getOperation(), names, signature)))
+    return failure();
+  if (failed(verifyMethodValueKinds(getOperation(), (*this)->getAttr("argument_kinds"),
+                                    signature.getInputs(), "argument_kinds", "argument")) ||
+      failed(verifyMethodValueKinds(getOperation(), (*this)->getAttr("result_kinds"),
+                                    signature.getResults(), "result_kinds", "result")))
     return failure();
   if (!getBody().hasOneBlock())
     return emitOpError("requires one ordered body block");

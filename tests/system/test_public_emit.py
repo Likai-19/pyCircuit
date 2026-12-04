@@ -535,7 +535,9 @@ def test_structured_link_publishes_verified_final_for_both_emitters(
 
 
 @pytest.mark.skipif(os.name == "nt", reason='Windows filenames cannot contain "')
-def test_portable_gfir_authenticates_the_complete_source_inventory(tmp_path: Path) -> None:
+def test_portable_gfir_authenticates_the_complete_source_inventory(
+    tmp_path: Path,
+) -> None:
     source = tmp_path / "source"
     source.mkdir()
     (source / "counter.py").write_text(
@@ -552,11 +554,16 @@ def test_portable_gfir_authenticates_the_complete_source_inventory(tmp_path: Pat
         unit = tmp_path / f"unit-{index}"
         _cli(
             "compile",
-            "--ir", "sac",
-            "-c", str(source / name),
-            "--source-root", str(source),
-            "--package-prefix", "saved",
-            "-o", str(unit),
+            "--ir",
+            "sac",
+            "-c",
+            str(source / name),
+            "--source-root",
+            str(source),
+            "--package-prefix",
+            "saved",
+            "-o",
+            str(unit),
         )
         units.append(str(unit))
     binding = ("--ir", "structured", "--top", "saved.counter.Counter")
@@ -615,20 +622,98 @@ def test_portable_gfir_authenticates_the_complete_source_inventory(tmp_path: Pat
             (broken / "unlisted.ac").write_text("unlisted", encoding="utf-8")
         outcome = _cli(
             "link",
-            "--from-gfir", str(broken),
-            "--target", "final", "-o", str(final), "--replace",
+            "--from-gfir",
+            str(broken),
+            "--target",
+            "final",
+            "-o",
+            str(final),
+            "--replace",
             expected=1,
         )
         assert diagnostic in outcome.stderr
         native = subprocess.run(
             [
                 str(_native() / "bin/pycircuit-link"),
-                "--verify-only", "--design", str(broken),
+                "--verify-only",
+                "--design",
+                str(broken),
             ],
-            capture_output=True, text=True, check=False,
+            capture_output=True,
+            text=True,
+            check=False,
         )
         assert native.returncode != 0 and diagnostic in native.stderr
         assert final.read_bytes() == published
+
+
+def test_installed_default_rejects_retired_paths_and_legacy_unit_receipt(tmp_path):
+    source = tmp_path / "counter.py"
+    source.write_text(
+        "import pycircuit as ac\n"
+        "@ac.module\n"
+        "def Counter(value: ac.u8) -> ac.u8:\n"
+        "    return value\n",
+        encoding="utf-8",
+    )
+    unit = tmp_path / "unit"
+    final = tmp_path / "counter.ac"
+    root = "retire.counter.Counter"
+    _cli(
+        "compile",
+        "-c",
+        str(source),
+        "--source-root",
+        str(tmp_path),
+        "--package-prefix",
+        "retire",
+        "-o",
+        str(unit),
+    )
+    receipt_path = unit / "unit.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["kind"] == "pycircuit-structured-source-unit"
+    assert (unit / receipt["files"]["body"]).suffix == ".sac"
+    _cli("link", str(unit), "--top", root, "-o", str(final))
+    original = final.read_bytes()
+    assert b'ac.stage = "final"' in original
+    result = _cli("link", "--from-anchor", str(unit), "--verify-only", expected=2)
+    assert "--from-anchor" in result.stderr
+
+    receipt["kind"] = "pycircuit-source-unit"
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    result = _cli(
+        "link",
+        str(unit),
+        "--top",
+        root,
+        "-o",
+        str(final),
+        "--replace",
+        expected=1,
+    )
+    assert "recompile with SAC" in result.stderr
+    assert final.read_bytes() == original
+
+    optimizer = (
+        _native()
+        / "bin"
+        / ("pycircuit-opt.exe" if os.name == "nt" else "pycircuit-opt")
+    )
+    result = subprocess.run(
+        [str(optimizer), "--help"],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "--gfir-to-hwir" in result.stdout
+    assert "--ac-verify-hardware" in result.stdout
+    for retired in (
+        "--ac-route-transactions",
+        "--ac-lower-transactions",
+        "--ac-verify-routed",
+    ):
+        assert retired not in result.stdout
 
 
 def test_emit_rejections_preserve_managed_and_unmanaged_outputs(tmp_path: Path) -> None:

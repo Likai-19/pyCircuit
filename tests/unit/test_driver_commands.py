@@ -1603,3 +1603,19 @@ def test_link_accepts_omitted_and_empty_parameter_bindings(
     assert first.code == 0, first.stderr
     assert second.code == 0, second.stderr
     assert omitted.read_bytes() == explicit.read_bytes() == b"// linked\n"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "option"),
+    [
+        (("compile", "--ir", "acir"), "acir"),
+        (("link", "--ir", "acir"), "acir"),
+        (("link", "--target", "anchor"), "anchor"),
+        (("link", "--from-anchor", "old"), "--from-anchor"),
+        (("run", "--ir", "acir"), "acir"),
+    ],
+)
+def test_public_cli_rejects_retired_source_and_anchor_options(arguments, option):
+    result = _cli(*arguments)
+    assert result.code == 2
+    assert option in result.stderr

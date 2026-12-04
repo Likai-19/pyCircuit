@@ -246,6 +246,35 @@ def test_saved_transaction_surface_rejects_a_wide_register_clock(
     _reject(tmp_path, package, assembly, "explicit register pin type")
 
 
+def test_final_receipts_reject_retired_source_ir(
+    tmp_path: Path, transaction_packages: dict[str, Path]
+) -> None:
+    final = transaction_packages["Clocked"].parent / "Clocked.ac"
+    contents = final.read_text(encoding="utf-8")
+    inputs = re.search(r"^\s*\^bb\d+\((%\w+): !ac\.bits<1>[^\n]*\):", contents, re.M)
+    assert inputs, contents
+    retired = (
+        f'\n    %legacy_predicate = "ac.source.predicate"({inputs[1]})'
+        " : (!ac.bits<1>) -> i1"
+    )
+    tampered = tmp_path / "retired-source-op.ac"
+    tampered.write_text(
+        contents[: inputs.end()] + retired + contents[inputs.end() :], encoding="utf-8"
+    )
+    native = _native() / "bin"
+    commands = (
+        [native / "pycircuit-opt", tampered, "--ac-verify-hardware"],
+        [native / "pycircuit-emit", tampered, "--target", "cpp"],
+        [native / "pycircuit-emit", tampered, "--target", "verilog"],
+    )
+    for command in commands:
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False, env=_environment()
+        )
+        assert result.returncode != 0
+        assert "unregistered operation 'ac.source.predicate'" in result.stderr
+
+
 def test_final_rule_does_not_admit_a_structured_state_write(
     tmp_path: Path, transaction_packages: dict[str, Path]
 ) -> None:
@@ -257,17 +286,48 @@ def test_final_rule_does_not_admit_a_structured_state_write(
     assert payload, rule["args"]
     tampered = tmp_path / "state-write-in-final.ac"
     tampered.write_text(
-        assembly[:rule.end()]
+        assembly[: rule.end()]
         + f"    gfir.write @current, {payload[1]} : !ac.bits<8>\n"
-        + assembly[rule.end():],
+        + assembly[rule.end() :],
         encoding="utf-8",
     )
     rejected = subprocess.run(
         [_native() / "bin" / "pycircuit-opt", tampered, "--ac-verify-hardware"],
-        capture_output=True, text=True, check=False, env=_environment(),
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_environment(),
     )
     assert rejected.returncode != 0
     assert "requires an ordered Rule or Method body" in rejected.stderr
+
+
+def test_retired_transaction_registration_marker_rejects_saved_programs(
+    tmp_path: Path, transaction_packages: dict[str, Path]
+) -> None:
+    package = transaction_packages["Top"]
+    assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
+    entry = "module attributes {"
+    assert assembly.startswith(entry)
+    marker = entry + "ac.registration_entry, "
+    _reject(
+        tmp_path, package, assembly.replace(entry, marker, 1), "ac.registration_entry"
+    )
+
+    final = package.parent / "Top.ac"
+    assembly = final.read_text(encoding="utf-8")
+    assert assembly.startswith(entry)
+    invalid = tmp_path / "forged-registration.ac"
+    invalid.write_text(assembly.replace(entry, marker, 1), encoding="utf-8")
+    rejected = subprocess.run(
+        [_native() / "bin" / "pycircuit-opt", invalid, "--ac-verify-hardware"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_environment(),
+    )
+    assert rejected.returncode != 0
+    assert "ac.registration_entry" in rejected.stderr
 
 
 @pytest.mark.parametrize("result", ["()", "(!ac.bits<1>)"], ids=["arity", "type"])
@@ -284,12 +344,49 @@ def test_branch_yields_match_the_structured_result_contract(
     )
     name = "%unused_branch_result = " if result != "()" else ""
     assembly, count = re.subn(
-        pattern, name + r"\g<branch>" + result
+        pattern,
+        name
+        + r"\g<branch>"
+        + result
         + r"\g<arm> \g<data> : !ac.bits<8>\g<otherwise> \g<data> : !ac.bits<8>",
         assembly,
     )
     assert count == 1
     _reject(tmp_path, package, assembly, "values must match the conditional results")
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "ac.branch",
+        "ac.state",
+        "ac.state.read",
+        "ac.state.write",
+        "ac.formal.write",
+        "ac.transaction",
+        "ac.queue",
+        "ac.queue.pop",
+        "ac.queue.peek",
+        "ac.queue.push",
+        "ac.source.index",
+        "ac.source.predicate",
+    ],
+)
+def test_native_parser_no_longer_registers_retired_source_ops(
+    tmp_path: Path,
+    operation: str,
+) -> None:
+    old = tmp_path / "retired-source-op.ac"
+    old.write_text(f'module {{ "{operation}"() : () -> () }}\n', encoding="utf-8")
+    result = subprocess.run(
+        [_native() / "bin" / "pycircuit-opt", old],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_environment(),
+    )
+    assert result.returncode != 0
+    assert f"unregistered operation '{operation}'" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -301,12 +398,17 @@ def test_branch_yields_match_the_structured_result_contract(
     ],
 )
 def test_saved_state_initializer_and_reset_contracts(
-    tmp_path: Path, transaction_packages: dict[str, Path], mutation: str, diagnostic: str
+    tmp_path: Path,
+    transaction_packages: dict[str, Path],
+    mutation: str,
+    diagnostic: str,
 ) -> None:
     package = transaction_packages["Top"]
     assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
     state = re.search(r"^(\s*)(gfir\.var @current init (%\w+))", assembly, re.M)
-    port = re.search(r"gfir\.module @surface\.design\.Top\((%\w+): !ac\.bits<1>", assembly)
+    port = re.search(
+        r"gfir\.module @surface\.design\.Top\((%\w+): !ac\.bits<1>", assembly
+    )
     assert state and port
     if mutation == "wrong-reset-type":
         replacement = f"{state[0]} reset({port[1]} : !ac.bits<1>)"
@@ -315,9 +417,9 @@ def test_saved_state_initializer_and_reset_contracts(
         replacement = (
             f'{state[1]}%computed_initializer = "ac.bits.binary"({state[3]}, {rhs}) '
             '{opcode = "add"} : (!ac.bits<8>, !ac.bits<8>) -> !ac.bits<8>\n'
-            f'{state[1]}gfir.var @current init %computed_initializer'
+            f"{state[1]}gfir.var @current init %computed_initializer"
         )
-    assembly = assembly[:state.start()] + replacement + assembly[state.end():]
+    assembly = assembly[: state.start()] + replacement + assembly[state.end() :]
     _reject(tmp_path, package, assembly, diagnostic)
 
 
@@ -326,20 +428,22 @@ def test_saved_method_rejects_a_recursive_call_in_a_dead_arm(
 ) -> None:
     package = transaction_packages["Top"]
     assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
-    method = re.search(r"gfir\.method @step\((%\w+): !ac\.bits<8>\)[^\n]*\{\n", assembly)
+    method = re.search(
+        r"gfir\.method @step\((%\w+): !ac\.bits<8>\)[^\n]*\{\n", assembly
+    )
     assert method, assembly
     dead_arm = (
         '      %never = "ac.bits.constant"() <{value = #ac.math_int<0>}> '
-        ': () -> !ac.bits<1>\n'
-        '      gfir.if %never : !ac.bits<1> -> () {\n'
+        ": () -> !ac.bits<1>\n"
+        "      gfir.if %never : !ac.bits<1> -> () {\n"
         f'        %recursive = gfir.call self["step"]({method[1]}) '
-        ': (!ac.bits<8>) -> !ac.bits<8>\n'
-        '        gfir.yield\n'
-        '      } else {\n'
-        '        gfir.yield\n'
-        '      }\n'
+        ": (!ac.bits<8>) -> !ac.bits<8>\n"
+        "        gfir.yield\n"
+        "      } else {\n"
+        "        gfir.yield\n"
+        "      }\n"
     )
-    assembly = assembly[:method.end()] + dead_arm + assembly[method.end():]
+    assembly = assembly[: method.end()] + dead_arm + assembly[method.end() :]
     _reject(tmp_path, package, assembly, "recursive GFIR methods are unsupported")
 
 
@@ -359,8 +463,7 @@ def test_saved_owner_and_method_contracts(
     package = transaction_packages["Top"]
     assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
     call = (
-        r'gfir\.call @child\["step"\]\((%\w+)\) : \(!ac\.bits<8>\)'
-        r' -> !ac\.bits<8>'
+        r'gfir\.call @child\["step"\]\((%\w+)\) : \(!ac\.bits<8>\)' r" -> !ac\.bits<8>"
     )
     if case == "foreign-state":
         assert "gfir.var @count " in assembly
@@ -368,23 +471,23 @@ def test_saved_owner_and_method_contracts(
     elif case == "call-arity":
         old, new = call, 'gfir.call @child["step"]() : () -> !ac.bits<8>'
     elif case == "call-input-type":
-        old = r'(^\s*)(%\w+) = ' + call
+        old = r"(^\s*)(%\w+) = " + call
         new = (
             r'\1%bad_input = "ac.bits.constant"() <{value = #ac.math_int<1>}>'
-            r' : () -> !ac.bits<1>\n'
+            r" : () -> !ac.bits<1>\n"
             r'\1\2 = gfir.call @child["step"](%bad_input) : (!ac.bits<1>) -> !ac.bits<8>'
         )
     elif case == "wide-guard":
-        old = r'(gfir\.method @step\((%\w+): !ac\.bits<8>\)[^\n]*\{\n)'
-        new = r'\1      gfir.guard \2 : !ac.bits<8>\n'
+        old = r"(gfir\.method @step\((%\w+): !ac\.bits<8>\)[^\n]*\{\n)"
+        new = r"\1      gfir.guard \2 : !ac.bits<8>\n"
     else:
         old = (
-            r'(gfir\.method @step[^\n]*\{\n(?:      [^\n]*\n)*?)'
-            r'      gfir\.yield %\w+ : !ac\.bits<8>'
+            r"(gfir\.method @step[^\n]*\{\n(?:      [^\n]*\n)*?)"
+            r"      gfir\.yield %\w+ : !ac\.bits<8>"
         )
         new = (
             r'\1      %bad_result = "ac.bits.constant"() <{value = #ac.math_int<1>}>'
-            r' : () -> !ac.bits<1>\n      gfir.yield %bad_result : !ac.bits<1>'
+            r" : () -> !ac.bits<1>\n      gfir.yield %bad_result : !ac.bits<1>"
         )
     assembly, count = re.subn(old, new, assembly, flags=re.M)
     assert count == 1
@@ -430,7 +533,10 @@ def Owner():
 
     def parse(path: Path):
         return subprocess.run(
-            [optimizer, path], capture_output=True, text=True, check=False,
+            [optimizer, path],
+            capture_output=True,
+            text=True,
+            check=False,
             env=_environment(),
         )
 
@@ -438,9 +544,9 @@ def Owner():
     assert accepted.returncode == 0, accepted.stderr
     assembly = body.read_text(encoding="utf-8")
     method = re.search(
-        r'  sac\.method @step\((%\w+): !ac\.bits<8>\)\[(%\w+) = [^\n]* guard \{\n'
-        r'(?P<body>.*?)'
-        r'(?P<yield>\s*sac\.yield (?P<predicate>%\w+) : !ac\.bits<1>)\n',
+        r"  sac\.method @step\((%\w+): !ac\.bits<8>\)\[(%\w+) = [^\n]* guard \{\n"
+        r"(?P<body>.*?)"
+        r"(?P<yield>\s*sac\.yield (?P<predicate>%\w+) : !ac\.bits<1>)\n",
         assembly,
         re.S,
     )
@@ -475,7 +581,10 @@ def test_saved_gfir_rejects_state_name_collisions(
     if collision == "state":
         pattern, replacement = r"^( +gfir\.var @current init [^\n]*)$", r"\1\n\1"
     else:
-        pattern, replacement = r"gfir\.instance @other of ", "gfir.instance @current of "
+        pattern, replacement = (
+            r"gfir\.instance @other of ",
+            "gfir.instance @current of ",
+        )
     assembly, count = re.subn(pattern, replacement, assembly, flags=re.M)
     assert count == 1
     _reject(tmp_path, package, assembly, "redefinition of symbol named 'current'")
@@ -486,17 +595,35 @@ def _published_design(tmp_path: Path, text: str) -> Path:
     source.write_text(text, encoding="utf-8")
     unit = tmp_path / "unit"
     _cli(
-        "compile", "-c", str(source), "--source-root", str(tmp_path),
-        "--package-prefix", "contracts", "-o", str(unit),
+        "compile",
+        "-c",
+        str(source),
+        "--source-root",
+        str(tmp_path),
+        "--package-prefix",
+        "contracts",
+        "-o",
+        str(unit),
     )
     package = tmp_path / "published"
     _cli(
-        "link", "--top", "contracts.design.Top", "--target", "gfir",
-        str(unit), "-o", str(package),
+        "link",
+        "--top",
+        "contracts.design.Top",
+        "--target",
+        "gfir",
+        str(unit),
+        "-o",
+        str(package),
     )
     _cli(
-        "link", "--from-gfir", str(package), "--target", "final",
-        "-o", str(tmp_path / "accepted.ac"),
+        "link",
+        "--from-gfir",
+        str(package),
+        "--target",
+        "final",
+        "-o",
+        str(tmp_path / "accepted.ac"),
     )
     return package
 
@@ -532,7 +659,7 @@ def Top(incoming: Word, other: Foreign) -> tuple[Word, Foreign]:
     assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
     foreign = ' !ac.struct<"contracts.design.Foreign">'
     state_type = ' !ac.struct<"contracts.design.Word">'
-    bound = re.search(r'(%\w+) = %\w+ :' + re.escape(foreign), assembly)
+    bound = re.search(r"(%\w+) = %\w+ :" + re.escape(foreign), assembly)
     assert bound, assembly
     assembly, count = re.subn(
         r"gfir\.write @current, %\w+ :" + re.escape(state_type),
@@ -540,7 +667,12 @@ def Top(incoming: Word, other: Foreign) -> tuple[Word, Foreign]:
         assembly,
     )
     assert count == 1
-    _reject(tmp_path, package, assembly, "state access payload type does not match its target")
+    _reject(
+        tmp_path,
+        package,
+        assembly,
+        "state access payload type does not match its target",
+    )
 
 
 @pytest.mark.parametrize(
@@ -552,7 +684,9 @@ def Top(incoming: Word, other: Foreign) -> tuple[Word, Foreign]:
     ],
 )
 def test_saved_indexed_state_write_checks_its_projection(
-    tmp_path: Path, mutation: str, diagnostic: str,
+    tmp_path: Path,
+    mutation: str,
+    diagnostic: str,
 ) -> None:
     package = _published_design(
         tmp_path,
@@ -575,18 +709,22 @@ def Top(index: ac.u1, value: ac.u8) -> ac.u8:
     )
     assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
     write = re.search(
-        r'gfir\.write @rows\[%\w+ : !ac\.bits<1>\], (%\w+) '
-        r'\{row_fields = \["data"\]\} : !ac\.bits<8>', assembly,
+        r"gfir\.write @rows\[%\w+ : !ac\.bits<1>\], (%\w+) "
+        r'\{row_fields = \["data"\]\} : !ac\.bits<8>',
+        assembly,
     )
     assert write, assembly
     replacements = {
         "unknown-field": write[0].replace('"data"', '"absent"'),
         "missing-index": re.sub(r"\[%\w+ : !ac\.bits<1>\]", "", write[0]),
-        "wide-index": re.sub(r"\[%\w+ : !ac\.bits<1>\]", f"[{write[1]} : !ac.bits<8>]", write[0]),
+        "wide-index": re.sub(
+            r"\[%\w+ : !ac\.bits<1>\]", f"[{write[1]} : !ac.bits<8>]", write[0]
+        ),
     }
     _reject(
-        tmp_path, package,
-        assembly[:write.start()] + replacements[mutation] + assembly[write.end():],
+        tmp_path,
+        package,
+        assembly[: write.start()] + replacements[mutation] + assembly[write.end() :],
         diagnostic,
     )
 
@@ -594,7 +732,10 @@ def Top(index: ac.u1, value: ac.u8) -> ac.u8:
 @pytest.mark.parametrize(
     "statement, diagnostic",
     [
-        ("%invalid = gfir.read @count : !ac.bits<8>", "requires a module graph or ordered body"),
+        (
+            "%invalid = gfir.read @count : !ac.bits<8>",
+            "requires a module graph or ordered body",
+        ),
         (
             '%payload = "ac.bits.constant"() <{value = #ac.math_int<1>}> : () -> !ac.bits<8>\n'
             "      gfir.write @count, %payload : !ac.bits<8>",
@@ -608,7 +749,9 @@ def Top(index: ac.u1, value: ac.u8) -> ac.u8:
     ids=["state-read", "state-write", "ordered-log"],
 )
 def test_saved_table_map_rejects_hidden_transaction_effects(
-    tmp_path: Path, statement: str, diagnostic: str,
+    tmp_path: Path,
+    statement: str,
+    diagnostic: str,
 ) -> None:
     package = _published_design(
         tmp_path,
@@ -628,5 +771,7 @@ def Top(values: ac.table[2, ac.u8], index: ac.u1) -> ac.u8:
     assembly = (package / "design.gfir.mlir").read_text(encoding="utf-8")
     table = re.search(r'"ac\.table\.map"\([^\n]*\(\{\n +\^bb\d+\([^\n]*\):\n', assembly)
     assert table, assembly
-    assembly = assembly[:table.end()] + f"      {statement}\n" + assembly[table.end():]
+    assembly = (
+        assembly[: table.end()] + f"      {statement}\n" + assembly[table.end() :]
+    )
     _reject(tmp_path, package, assembly, diagnostic)
