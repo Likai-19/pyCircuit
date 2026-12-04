@@ -1,15 +1,11 @@
-"""A loop ordinal used as a memory address compiles to round-trippable SAC.
-
-A structured loop without carried values ends its body with
-`sac.step() : ()`; the step's assembly accepts the empty carried-type list,
-so the published unit passes native verification instead of failing to parse.
-"""
+"""Check the ordinal supplies the Memory address in a round-trippable SAC unit."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -77,17 +73,40 @@ def compile_case(name, body):
     )
     assert result.returncode == 0, commands[-1]
     assert "Traceback" not in result.stderr, commands[-1]
-    text = (folder / "sac" / "store.sac").read_text()
+    unit = folder / "sac"
+    text = (unit / "store.sac").read_text()
+    verified = subprocess.run(
+        [
+            args.linker,
+            "--verify-only",
+            "--body",
+            unit / "store.sac",
+            "--header",
+            unit / "store.interface.sac",
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=600,
+    )
+    assert verified.returncode == 0, verified.stderr
     return text[text.index("sac.rule @looped") :]
 
 
-# The loop carries nothing: the ordinal alone addresses the memory.
 rule = compile_case(
     "ordinal_address", "        for i in range(2):\n            memory.write(i, 1)\n"
 )
 assert "sac.loop range 2" in rule, rule
-assert "sac.ordinal" in rule, rule
-assert "sac.step() : ()" in rule, rule
+ordinal = re.search(r"(%\w+) = sac\.ordinal %\w+ : i64 -> <1>", rule)
+assert ordinal, rule
+address = re.search(
+    r'(%\w+) = "ac\.bits\.resize"\(' + re.escape(ordinal[1])
+    + r'\) <\{mode = "zext"\}> : \(!ac\.bits<1>\) -> !ac\.bits<2>',
+    rule,
+)
+assert address, rule
+write = re.search(r'sac\.call %\w+\["write"\]\((%\w+),', rule)
+assert write and write[1] == address[1], rule
 
 (build / "commands.json").write_text(json.dumps(commands, indent=2) + "\n")
 print(f"loop ordinal address evidence: {build}")

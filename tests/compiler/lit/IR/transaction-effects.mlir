@@ -50,7 +50,7 @@ module attributes {ac.source_owner = {package = "effects", path = "transaction.p
 // CHECK: sac.call self["add"]
 // CHECK: %[[LEFT:.+]] = sac.instance @left
 // CHECK: %[[RIGHT:.+]] = sac.instance @right
-// CHECK: sac.rule @step() [%[[A:.+]] = %[[LEFT]]
+// CHECK: sac.rule @step(){{ *}}[%[[A:.+]] = %[[LEFT]]
 // CHECK-SAME: %[[B:.+]] = %[[RIGHT]]
 // CHECK: sac.call %[[A]]["relay"]
 // CHECK: sac.call %[[A]]["add"]
